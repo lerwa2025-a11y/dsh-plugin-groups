@@ -21,73 +21,47 @@ window.__ModuleLoader__.load({
     const LAYOUT_URL = '/plugin-groups/layout';
     const LAYOUT_STORE = 'dsh-plugin-groups.layout.v1';
 
-    /*
-     * There is deliberately no version label in the toolbar any more.
-     *
-     * It used to show the package version (served by the Host from
-     * package.json) plus a client build stamp in its tooltip. Both answered
-     * maintenance questions, not user questions: which release is installed is
-     * already visible in the official plugin page, and "did the page pick up my
-     * last edit" is answered by a reload. Walking into the settings page and
-     * being told a version number is noise, so the panel no longer carries one.
-     */
-
-    /**
-     * This bundle's own package name. A hard rule, not a heuristic: a plugin must
-     * never be able to switch itself off from its own page, because that would
-     * remove the very UI the click came from and leave the tab pointing at a
-     * stopped plugin. The Host would also refuse it or require a restart.
-     */
     const SELF_PACKAGE = 'dsh-plugin-groups';
 
     /** The live Client context, set once by `apply`. */
     let liveCtx = null;
 
-    /** Group accent colours; decorative only, surfaces stay host-themed. */
-    const ACCENTS = ['#4f86d6', '#3fa88a', '#c98a3f', '#9a6bd1', '#4aa3c7', '#c2607a', '#7d9a3f', '#b06a4a'];
+    /** Group accent colours; decorative only. */
+    const ACCENTS = ['#7FB069', '#8AB4F8', '#E59866', '#9a6bd1', '#4aa3c7', '#F28B82', '#A1D489', '#FCD34D'];
 
     /**
-     * Colours a tag can use. The name is storage; the value is what renders.
-     * A tag is free text chosen by the user — the colour only groups tags that
-     * mean the same kind of thing to that user.
+     * Colours a tag can use. Mapped to the refined dark-surface pill palette
+     * from the UI design spec while keeping stored keys 100% compatible.
      */
     const TAG_COLORS = [
-      { key: 'red', label: '红', color: '#d9534f' },
-      { key: 'orange', label: '橙', color: '#d9822b' },
-      { key: 'yellow', label: '黄', color: '#c9a227' },
-      { key: 'green', label: '绿', color: '#3fa88a' },
-      { key: 'cyan', label: '青', color: '#3fa3b8' },
-      { key: 'blue', label: '蓝', color: '#4f86d6' },
-      { key: 'purple', label: '紫', color: '#9a6bd1' },
-      { key: 'pink', label: '粉', color: '#c2607a' },
-      { key: 'gray', label: '灰', color: '#8a8a8a' },
+      { key: 'red', label: '红', color: '#F28B82', bg: '#3B2024' },
+      { key: 'orange', label: '橙', color: '#E59866', bg: '#38271B' },
+      { key: 'yellow', label: '黄', color: '#FCD34D', bg: '#362B1A' },
+      { key: 'green', label: '绿', color: '#81C995', bg: '#1D3324' },
+      { key: 'cyan', label: '青', color: '#7DD3FC', bg: '#182F3B' },
+      { key: 'blue', label: '蓝', color: '#8AB4F8', bg: '#1E2D42' },
+      { key: 'purple', label: '紫', color: '#C4B5FD', bg: '#2B223E' },
+      { key: 'pink', label: '粉', color: '#F9A8D4', bg: '#3A1F31' },
+      { key: 'gray', label: '灰', color: '#9CA3AF', bg: '#30353C' },
     ];
 
     const TAG_COLOR_KEYS = TAG_COLORS.map((entry) => entry.key);
 
-    /** The colour for a stored key, falling back to gray for unknown keys. */
-    function tagColorOf(key) {
-      return (TAG_COLORS.find((entry) => entry.key === key) ?? TAG_COLORS[TAG_COLORS.length - 1]).color;
+    function tagColorEntryOf(key) {
+      return TAG_COLORS.find((entry) => entry.key === key) ?? TAG_COLORS[TAG_COLORS.length - 1];
     }
 
-    const EMPTY = { version: 1, groups: [], order: [], notes: {}, tags: {}, presets: {} };
+    function tagColorOf(key) {
+      return tagColorEntryOf(key).color;
+    }
 
-    /**
-     * Preset ids.
-     *
-     * v0.4: presets are no longer a fixed pair. There can be as many as the user
-     * wants, so the id is generated when a preset is created and never changes
-     * afterwards — renaming only touches `name`. That keeps a saved preset from
-     * being orphaned by a rename, which was the whole reason the old code pinned
-     * the ids to `p1`/`p2`.
-     *
-     * Ordering is the object key order of `layout.presets`. All ids start with a
-     * letter (`p…`), never a digit, so JS keeps insertion order for them instead
-     * of re-sorting numerically.
-     */
+    function tagBgOf(key) {
+      return tagColorEntryOf(key).bg;
+    }
+
+    const EMPTY = { version: 1, groups: [], order: [], notes: {}, tags: {}, presets: {}, ignores: {} };
     const PRESET_ID_PREFIX = 'p';
 
-    /** 生成一个不与现有预设冲突的 id。 */
     function newPresetId(existing) {
       const taken = new Set(Object.keys(existing && typeof existing === 'object' ? existing : {}));
       let id = '';
@@ -108,12 +82,179 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Persistence strategy, decided once at first read.
-     *   'file'  — the Host half's route answered, so the layout lives beside the
-     *             profile and survives browser storage clearing.
-     *   'local' — the route is not mounted yet (the Host half needs a restart),
-     *             so fall back to browser storage and keep working now.
+     * A batch update belongs to the plugin, not to the panel that started it.
+     * Switching pages unmounts this view mid-run, so the queue, the request id
+     * and the report all live out here: the run keeps going, and coming back
+     * shows the same lines instead of an empty page and a plugin that briefly
+     * looks uninstalled while `node_modules` is being rewritten.
      */
+    const updateSession = {
+      running: false,
+      entries: [],
+      done: 0,
+      total: 0,
+      requestId: null,
+    };
+
+    const updateWatchers = new Set();
+
+    function updateSnapshot() {
+      if (updateSession.entries.length === 0) return null;
+      return {
+        entries: updateSession.entries.map((row) => ({ ...row })),
+        done: updateSession.done,
+        total: updateSession.total,
+        running: updateSession.running,
+      };
+    }
+
+    function emitUpdateSession() {
+      const snapshot = updateSnapshot();
+      for (const watcher of Array.from(updateWatchers)) {
+        try {
+          watcher(snapshot);
+        } catch {
+          // A view that is already gone must never stop the queue.
+        }
+      }
+    }
+
+    /** Reopen the report the last run left behind, if there is one. */
+    function readUpdateSession() {
+      return updateSnapshot();
+    }
+
+    /** Drop the finished report for good (its own close button). */
+    function dismissUpdateSession() {
+      updateSession.entries = [];
+      updateSession.done = 0;
+      updateSession.total = 0;
+      emitUpdateSession();
+    }
+
+    function newRequestId() {
+      return `pgv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+
+    /**
+     * One install through the official `pluginManager.updateBundle`, which needs
+     * the exact target version and the registry that answered `listVersions`.
+     * `requestId` names the run, so a view that returns can ask
+     * `waitForInstall` what happened while it was away.
+     */
+    async function installBundleVersion(bundleName, version, registry, requestId) {
+      const remote = pluginManagerRemote();
+      if (!remote || typeof remote.updateBundle !== 'function') {
+        return { ok: false, reason: '读不到官方更新接口，请到官方插件页手动更新。' };
+      }
+      try {
+        const options = requestId ? { requestId } : {};
+        if (registry) options.registry = registry;
+        const result = await remote.updateBundle(bundleName, version, options);
+        if (result && result.ok === false) {
+          return { ok: false, reason: result?.error?.message ?? '官方接口拒绝' };
+        }
+        const outcome = result?.ok ? result.value?.result : undefined;
+        const applied = outcome?.application;
+        if (applied === 'failed') {
+          return { ok: false, to: version, reason: '安装出错，已退回原版本。' };
+        }
+        if (applied === 'cancelled') {
+          return { ok: false, to: version, reason: '更新被取消，已恢复原版本。' };
+        }
+        return {
+          ok: true,
+          to: version,
+          note: applied === 'restart-required'
+            ? '重启 DSH 后生效'
+            : applied === 'overridden'
+              ? '版本支持要求被豁免'
+              : '',
+        };
+      } catch (error) {
+        return { ok: false, reason: String(error?.message ?? error) };
+      }
+    }
+
+    /**
+     * Run the queue one plugin at a time, outside any view's lifetime.
+     *
+     * Sequential on purpose: every install rewrites `node_modules`, and two
+     * installers writing at once is a good way to leave a half-installed plugin.
+     * Nothing here touches React state, so unmounting the panel cannot cancel it.
+     */
+    async function runUpdateQueue(queue) {
+      if (updateSession.running || queue.length === 0) return;
+      updateSession.running = true;
+      updateSession.done = 0;
+      updateSession.total = queue.length;
+      updateSession.entries = queue.map((item) => ({
+        name: item.name,
+        label: item.label,
+        from: item.from,
+        to: item.to,
+        state: '等待',
+        note: '',
+        ok: false,
+      }));
+      emitUpdateSession();
+
+      for (const item of queue) {
+        const row = updateSession.entries.find((entry) => entry.name === item.name);
+        if (row) row.state = '更新中';
+        emitUpdateSession();
+
+        updateSession.requestId = newRequestId();
+        const result = await installBundleVersion(
+          item.name,
+          item.to,
+          item.registry,
+          updateSession.requestId,
+        );
+        updateSession.requestId = null;
+
+        if (row) {
+          row.state = result.ok ? '已更新' : '失败';
+          row.note = result.ok ? result.note : result.reason;
+          row.ok = Boolean(result.ok);
+        }
+        updateSession.done += 1;
+        emitUpdateSession();
+      }
+
+      updateSession.running = false;
+      emitUpdateSession();
+    }
+
+    /** Best-effort clipboard write: DSH runs in a webview where the async API
+     * can be denied, so fall back to the old selection trick. */
+    async function copyText(text) {
+      const value = String(text ?? '');
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(value);
+          return true;
+        }
+      } catch {
+        // fall through
+      }
+      try {
+        const area = document.createElement('textarea');
+        area.value = value;
+        area.setAttribute('readonly', 'readonly');
+        area.style.position = 'fixed';
+        area.style.top = '-1000px';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(area);
+        return ok;
+      } catch {
+        return false;
+      }
+    }
+
     let storageMode = null;
 
     function readLocal() {
@@ -135,15 +276,6 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /**
-     * The persisted layout holds the group structure plus one flat `notes` map
-     * keyed by package name. Notes are deliberately not nested under a group:
-     * a plugin keeps its note when it moves between groups, and deleting a group
-     * never takes a note with it.
-     *
-     * Open/closed state is NOT saved: every visit starts fully collapsed and
-     * expanding lasts only while the tab stays mounted.
-     */
     function normalizeLayout(value) {
       const source = value && typeof value === 'object' ? value : {};
       const ids = (list) => (Array.isArray(list) ? list.filter((id) => typeof id === 'string') : []);
@@ -154,13 +286,6 @@ window.__ModuleLoader__.load({
       for (const [name, text] of Object.entries(rawNotes)) {
         if (typeof text === 'string' && text.trim()) notes[name] = text;
       }
-      /*
-       * Tags: one flat map from package name to a list of { text, color }.
-       * A tag is free text with a colour, so it can name a plugin's kind —
-       * "工具型", "界面型", "桥接型", "服务型" — and an agent can set tags by
-       * editing the same file. Kept keyed by package, not by group, so a tag
-       * survives the plugin moving between groups or the group being deleted.
-       */
       const rawTags = source.tags && typeof source.tags === 'object' && !Array.isArray(source.tags)
         ? source.tags
         : {};
@@ -175,33 +300,10 @@ window.__ModuleLoader__.load({
           }));
         if (clean.length) tags[name] = clean;
       }
-      /*
-       * Presets: two fixed slots, each a full snapshot of "how the plugin page
-       * looked and which parts were running".
-       *
-       * A preset carries four things, because a "situation" is not just a set of
-       * switches:
-       *   states   package -> on/off, the plugin-level switches
-       *   groups   the grouping itself: names, colours, members, locks
-       *   components entryId -> on/off, the pieces inside each bundle
-       *   notes/tags  the user's own annotations
-       *
-       * Everything is optional and versioned by absence: a preset saved before a
-       * field existed simply does not restore that field, so old presets keep
-       * working instead of silently clearing things.
-       *
-       * `states` and `components` map a name -> boolean. A name absent from the
-       * snapshot is not touched on apply, which is what keeps plugins installed
-       * after the snapshot sitting in "未分组" with their current switches.
-       */
       const rawPresets = source.presets && typeof source.presets === 'object' && !Array.isArray(source.presets)
         ? source.presets
         : {};
       const presets = {};
-      /*
-       * v0.4: iterate every key, not a fixed list. Old files only contain p1/p2
-       * and load exactly as before; new files may contain any number of ids.
-       */
       for (const slot of Object.keys(rawPresets)) {
         const raw = rawPresets[slot];
         if (!raw || typeof raw !== 'object') continue;
@@ -254,8 +356,6 @@ window.__ModuleLoader__.load({
         presets[slot] = {
           name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 20) : '',
           at: typeof raw.at === 'string' ? raw.at : '',
-          // Presence of every plugin at save time; see snapshotOf for why this
-          // differs from `states`. Missing on slots written by older builds.
           present: boolMap(raw.present),
           states,
           components,
@@ -264,6 +364,15 @@ window.__ModuleLoader__.load({
           notes,
           tags,
         };
+      }
+      const rawIgnores = source.ignores && typeof source.ignores === 'object' && !Array.isArray(source.ignores)
+        ? source.ignores
+        : {};
+      const ignores = {};
+      for (const [name, version] of Object.entries(rawIgnores)) {
+        if (typeof name !== 'string' || !name) continue;
+        if (typeof version !== 'string' || !version) continue;
+        ignores[name] = version;
       }
       return {
         version: 1,
@@ -279,30 +388,16 @@ window.__ModuleLoader__.load({
         notes,
         tags,
         presets,
+        ignores,
       };
     }
 
-    /**
-     * Read the layout, merging the file with the browser copy.
-     *
-     * The file is authoritative for the group structure, but an older Host drops
-     * fields it does not know (tags were lost that way before the Host code was
-     * updated). So notes and tags are unioned with the local copy: the file wins
-     * when it has a value, and the local copy fills anything the file dropped.
-     * That keeps the user's typing alive across a page change even before a DSH
-     * restart loads the new Host half.
-     */
     async function fetchLayout() {
       const local = readLocal();
       try {
         const response = await fetch(LAYOUT_URL, { headers: { accept: 'application/json' } });
         if (!response.ok) throw new Error(String(response.status));
         const payload = await response.json();
-        /*
-         * `pluginVersion` may still ride along on older Host builds; nothing in
-         * the page reads it any more (the version label is gone), and
-         * normalizeLayout drops unknown fields, so it is simply ignored.
-         */
         const stored = normalizeLayout(payload);
         storageMode = 'file';
 
@@ -310,11 +405,9 @@ window.__ModuleLoader__.load({
           ...stored,
           notes: { ...(local?.notes ?? {}), ...stored.notes },
           tags: { ...(local?.tags ?? {}), ...stored.tags },
-          // Presets get the same treatment as notes and tags: the file wins per
-          // slot, the browser copy fills any slot the Host dropped.
           presets: { ...(local?.presets ?? {}), ...stored.presets },
+          ignores: { ...(local?.ignores ?? {}), ...stored.ignores },
         };
-        // Persist the merge back so the browser copy tracks the file.
         writeLocal(merged);
         return merged;
       } catch {
@@ -323,23 +416,6 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /**
-     * Rebuild one snapshot group against the plugins that exist right now.
-     *
-     * Pure data, deliberately outside the component: it is the only part of a
-     * preset restore that can get the grouping wrong, so it is written to be
-     * verifiable without a browser (see the round-trip test used for the same
-     * purpose when the layout shape changed).
-     *
-     * Rules:
-     *   - a member that did not exist when the snapshot was taken is dropped
-     *     (it stays in 未分组, and `dropped` reports how many);
-     *   - a duplicate member is dropped rather than listed twice;
-     *   - a non-string member is ignored instead of trusted.
-     *
-     * `known` is the presence set: `present` when the slot has one, and the old
-     * switch map only as a fallback for slots saved before that field existed.
-     */
     function rebaseGroup(group, known) {
       const members = [];
       const seen = new Set();
@@ -362,7 +438,6 @@ window.__ModuleLoader__.load({
       };
     }
 
-    /** The presence set a preset slot promises, newest field first. */
     function presenceOf(preset) {
       if (preset?.present && typeof preset.present === 'object') {
         return new Set(Object.keys(preset.present));
@@ -372,12 +447,6 @@ window.__ModuleLoader__.load({
 
     async function persistLayout(layout) {
       const safe = normalizeLayout(layout);
-      /*
-       * Always mirror into browser storage. The Host half runs old code until DSH
-       * restarts, and an old Host drops fields it does not know (tags were being
-       * lost that way). The local copy is the durable one until the restart, and
-       * `fetchLayout` merges the two, so nothing the user typed is discarded.
-       */
       writeLocal(safe);
       if (storageMode === 'file') {
         const response = await fetch(LAYOUT_URL, {
@@ -424,6 +493,212 @@ window.__ModuleLoader__.load({
       return pickLocalized(bundle?.meta?.description) || bundle?.description || '';
     }
 
+    // ------------------------------------------------------ update detection
+
+    /**
+     * Compare two semver-like strings (e.g. "0.4.1" vs "0.4.2").
+     * Returns > 0 if a > b, < 0 if a < b, 0 if equal.
+     */
+    function compareVersions(a, b) {
+      const clean = (v) => String(v ?? '').trim().replace(/^v/i, '').split('-')[0].split('.');
+      const pa = clean(a);
+      const pb = clean(b);
+      const len = Math.max(pa.length, pb.length);
+      for (let i = 0; i < len; i += 1) {
+        const na = parseInt(pa[i] ?? '0', 10);
+        const nb = parseInt(pb[i] ?? '0', 10);
+        if (Number.isNaN(na) || Number.isNaN(nb)) {
+          const sa = pa[i] ?? '';
+          const sb = pb[i] ?? '';
+          if (sa !== sb) return sa > sb ? 1 : -1;
+        } else if (na !== nb) {
+          return na - nb;
+        }
+      }
+      return 0;
+    }
+
+    /**
+     * Extract version & update metadata for one bundle from the probed update map.
+     *
+     * DSH itself decides what a bundle can do: `listBundles()` sets `update` to
+     * `'registry'` for a third-party profile dependency stored as a registry spec,
+     * `'git'` for one pinned to a full commit, and leaves it absent otherwise.
+     * Only `registry` bundles can be asked for newer versions at all.
+     *
+     * Returns null when there is nothing to show, or:
+     *   { current: string, latest: string, registry: string|null, canDirectUpdate: boolean }
+     */
+    function extractUpdateInfo(bundle, extraMap) {
+      if (!bundle || !bundle.name) return null;
+      const extra = extraMap && typeof extraMap === 'object' ? extraMap[bundle.name] : null;
+      if (!extra) return null;
+
+      const current = String(extra.current ?? bundle.version ?? bundle.installedVersion ?? '').trim();
+      const latest = String(extra.latest ?? '').trim();
+      if (!latest) return null;
+      if (current && compareVersions(latest, current) <= 0) return null;
+
+      // `updateBundle` needs the exact target version, a registry spec, and no
+      // plugin-management restriction — `listBundles` already answers the first two.
+      const canDirectUpdate = bundle.update === 'registry' && bundle.readOnlyReason === undefined;
+
+      return {
+        current: current || '当前版本',
+        latest,
+        registry: extra.registry ?? null,
+        canDirectUpdate,
+      };
+    }
+
+    /**
+     * The update-available list for one bundle, as `pluginManager.listVersions`
+     * reports it: `{ status: 'listed', installed, registry, versions: [...] }`
+     * or `{ status: 'refused', problem, reason }`.
+     *
+     * Picks the same target the official plugins page would: the newest version
+     * that is a bundle, compatible with this DSH, not deprecated, not a prerelease.
+     */
+    function pickTargetVersion(list) {
+      if (!list || list.status !== 'listed' || !Array.isArray(list.versions)) return null;
+      const usable = (version) => Boolean(version)
+        && version.bundle === true
+        && version.incompatible === undefined
+        && version.deprecated === undefined;
+      const stable = list.versions.filter((version) => usable(version) && version.prerelease !== true)[0];
+      const fallback = list.versions.filter(usable)[0];
+      const target = stable ?? fallback;
+      if (!target) return null;
+      return {
+        latest: target.version,
+        // `installed` is what this profile has; leave it undefined when the
+        // registry did not echo it so `extractUpdateInfo` can fall back to the row.
+        current: list.installed || undefined,
+        registry: list.registry ?? null,
+        prerelease: target.prerelease === true,
+      };
+    }
+
+    /**
+     * Ask the official pluginManager for the newer published versions of every
+     * registry-updatable bundle. Reads only `update === 'registry'` rows — DSH
+     * offers no "list everything new" call, and official bundles follow the DSH
+     * version so they are never listed.
+     *
+     * Never throws and never blocks the inventory: a bundle whose lookup fails is
+     * simply left out, so a flaky registry degrades to "no update badges".
+     *
+     * `onSettled(done, total, found)` fires once per answered lookup so the panel
+     * can say "checking 3/7" instead of showing a silent gap.
+     */
+    async function probeRemoteUpdates(remote, bundles, onSettled) {
+      if (!remote || typeof remote.listVersions !== 'function' || !Array.isArray(bundles)) {
+        return { map: {}, total: 0, answered: 0 };
+      }
+      const targets = bundles.filter((bundle) => bundle?.name && bundle.update === 'registry');
+      if (targets.length === 0) return { map: {}, total: 0, answered: 0 };
+      const map = {};
+      let answered = 0;
+      await Promise.all(targets.map(async (bundle) => {
+        try {
+          const res = await remote.listVersions(bundle.name, {});
+          const list = res?.ok ? res.value : null;
+          const target = pickTargetVersion(list);
+          if (target) map[bundle.name] = target;
+          if (list) answered += 1;
+        } catch {
+          // A registry that timed out simply leaves this row without a badge.
+        }
+        if (typeof onSettled === 'function') onSettled(answered, targets.length, Object.keys(map).length);
+      }));
+      return { map, total: targets.length, answered };
+    }
+
+    // --------------------------------------------------------- linear svg icons
+
+    const SVG_PROPS = {
+      width: 15, height: 15, viewBox: '0 0 24 24', 'aria-hidden': true,
+      fill: 'none', stroke: 'currentColor', 'stroke-width': 1.9,
+      'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+    };
+
+    const ICONS = {
+      add: (size = 15) => h('svg', { ...SVG_PROPS, width: size, height: size }, [
+        h('path', { key: 'v', d: 'M12 5v14' }),
+        h('path', { key: 'h', d: 'M5 12h14' }),
+      ]),
+      refresh: (size = 15) => h('svg', { ...SVG_PROPS, width: size, height: size }, [
+        h('path', { key: 'a', d: 'M21 12a9 9 0 1 1-2.64-6.36' }),
+        h('path', { key: 'b', d: 'M21 3v6h-6' }),
+      ]),
+      unfold: (size = 15) => h('svg', { ...SVG_PROPS, width: size, height: size }, [
+        h('path', { key: 'u', d: 'M7 9l5-5 5 5' }),
+        h('path', { key: 'd', d: 'M7 15l5 5 5-5' }),
+      ]),
+      fold: (size = 15) => h('svg', { ...SVG_PROPS, width: size, height: size }, [
+        h('path', { key: 'u', d: 'M7 4l5 5 5-5' }),
+        h('path', { key: 'd', d: 'M7 20l5-5 5 5' }),
+      ]),
+      search: (size = 15) => h('svg', { ...SVG_PROPS, width: size, height: size }, [
+        h('circle', { key: 'c', cx: 11, cy: 11, r: 7 }),
+        h('path', { key: 'l', d: 'M20 20l-3.8-3.8' }),
+      ]),
+      save: (size = 15) => h('svg', { ...SVG_PROPS, width: size, height: size }, [
+        h('path', { key: 'b', d: 'M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z' }),
+        h('path', { key: 'i1', d: 'M17 21v-8H7v8' }),
+        h('path', { key: 'i2', d: 'M7 3v5h8' }),
+      ]),
+      bolt: (size = 15) => h('svg', { ...SVG_PROPS, width: size, height: size }, [
+        h('path', { key: 'p', d: 'M13 2L4 14h7l-1 8 9-12h-7l1-8z' }),
+      ]),
+      chevronRight: (size = 15) => h('svg', { ...SVG_PROPS, width: size, height: size }, [
+        h('path', { key: 'p', d: 'M9 6l6 6-6 6' }),
+      ]),
+      lock: (size = 15) => h('svg', { ...SVG_PROPS, width: size, height: size }, [
+        h('rect', { key: 'r', x: 5, y: 11, width: 14, height: 10, rx: 2 }),
+        h('path', { key: 'a', d: 'M8 11V7a4 4 0 0 1 8 0v4' }),
+      ]),
+      lockOpen: (size = 15) => h('svg', { ...SVG_PROPS, width: size, height: size }, [
+        h('rect', { key: 'r', x: 5, y: 11, width: 14, height: 10, rx: 2 }),
+        h('path', { key: 'a', d: 'M8 11V7a4 4 0 0 1 7.6-1.6' }),
+      ]),
+      more: (size = 15) => h('svg', { ...SVG_PROPS, width: size, height: size, fill: 'currentColor', stroke: 'none' }, [
+        h('circle', { key: '1', cx: 6, cy: 12, r: 1.6 }),
+        h('circle', { key: '2', cx: 12, cy: 12, r: 1.6 }),
+        h('circle', { key: '3', cx: 18, cy: 12, r: 1.6 }),
+      ]),
+      northEast: (size = 13) => h('svg', { ...SVG_PROPS, width: size, height: size }, [
+        h('path', { key: 'a', d: 'M7 17L17 7' }),
+        h('path', { key: 'b', d: 'M9 7h8v8' }),
+      ]),
+      update: (size = 13) => h('svg', { ...SVG_PROPS, width: size, height: size }, [
+        h('path', { key: 'a', d: 'M12 19V5' }),
+        h('path', { key: 'b', d: 'M6 11l6-6 6 6' }),
+      ]),
+      tag: (size = 13) => h('svg', {
+        width: size, height: size, viewBox: '0 0 16 16', 'aria-hidden': true,
+        fill: 'none', stroke: 'currentColor', 'stroke-width': 1.4,
+        'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      }, [
+        h('path', { key: 'p', d: 'M3 3.5h4.2l1.6 1.9h4v6.6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z' }),
+        h('circle', { key: 'c', cx: 6.6, cy: 9.1, r: 1.15 }),
+        h('path', { key: 's', d: 'M7.5 9.9l4.1 3' }),
+      ]),
+      note: (size = 13) => h('svg', {
+        width: size, height: size, viewBox: '0 0 16 16', 'aria-hidden': true,
+        fill: 'none', stroke: 'currentColor', 'stroke-width': 1.4,
+        'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      }, [
+        h('path', { key: 'b', d: 'M2.5 3.5h11v9h-11z' }),
+        h('path', { key: 'l1', d: 'M5 6.5h6' }),
+        h('path', { key: 'l2', d: 'M5 9h4' }),
+      ]),
+      remove: (size = 13) => h('svg', { ...SVG_PROPS, width: size, height: size }, [
+        h('path', { key: 'a', d: 'M9 14l-5-5 5-5' }),
+        h('path', { key: 'b', d: 'M4 9h10.5a4.5 4.5 0 0 1 0 9H11' }),
+      ]),
+    };
+
     // -------------------------------------------------------------------- view
 
     function GroupsView(props) {
@@ -431,98 +706,50 @@ window.__ModuleLoader__.load({
 
       const [phase, setPhase] = useState('loading');
       const [bundles, setBundles] = useState([]);
-      /**
-       * Component rows from `listPlugins()`, keyed by `entryId`.
-       *
-       * This is what makes "the plugin is on but one of its parts is not" visible.
-       * A bundle is one package; the pieces it inserts are separate entries that
-       * each carry their own `enabled`. The official detail page shows them as
-       * "共 N 个 · M 运行中" — this map holds the same facts so the group view can
-       * reconcile them per row instead of trusting the bundle switch alone.
-       */
       const [pluginRows, setPluginRows] = useState({});
+      const [updateMap, setUpdateMap] = useState({});
+      /** Where the version probe stands: 'idle' | 'probing' | 'done' | 'none'. */
+      const [updatePhase, setUpdatePhase] = useState('idle');
+      const [updateProgress, setUpdateProgress] = useState({ done: 0, total: 0, found: 0 });
+      const [updating, setUpdating] = useState({});
       const [notice, setNotice] = useState(null);
       const [layout, setLayout] = useState(EMPTY);
       const [busy, setBusy] = useState({});
-
-      /**
-       * Preset application progress: { slot, done, total } while a preset is
-       * being restored, null otherwise. Applying touches up to ~30 plugins one
-       * at a time, so the toolbar has to say what it is doing instead of just
-       * freezing.
-       */
       const [applying, setApplying] = useState(null);
-
-      /**
-       * Group enable-all progress: { id, done, total } while one group's
-       * plugins are being switched on one Remote call at a time, null
-       * otherwise. Same reason as `applying`: the button beside the group has
-       * to say what it is doing instead of just freezing.
-       */
       const [groupApplying, setGroupApplying] = useState(null);
 
       /** Which preset menu is open: null | 'save' | 'apply'. */
       const [presetMenu, setPresetMenu] = useState(null);
-      /*
-       * Inline rename / create box inside a preset menu (v0.4).
-       *
-       * Why not window.prompt: this UI runs inside Electron, where `prompt` is
-       * not implemented — it logs a warning and returns null, so the old code
-       * hit `if (next === null) return` and did nothing. That is exactly the
-       * "点了没反应" report. An in-app input also gets focus management, Escape
-       * and validation for free.
-       *
-       * Shape: { mode: 'rename' | 'create', slot: string, value: string } | null
-       * `slot` is '' when creating, because the id does not exist yet.
-       */
+      /** Which group's "..." overflow menu is open: groupId | null. */
+      const [groupMenu, setGroupMenu] = useState(null);
+
       const [presetEdit, setPresetEdit] = useState(null);
       const [picker, setPicker] = useState(null);
       const [drag, setDrag] = useState(null);
       const [editing, setEditing] = useState(null);
       const [mode, setMode] = useState('');
-
-      /** Package name whose note is being edited, with the draft text. */
       const [noting, setNoting] = useState(null);
-
-      /** Package name whose colour mark is being chosen. */
       const [marking, setMarking] = useState(null);
-
-      /**
-       * Search query. A blank string means "no filter", anything else puts the
-       * view in filter mode: only matching plugins and the groups holding them
-       * stay visible, and those groups force themselves open.
-       *
-       * Kept as one plain string rather than a structured filter object — the
-       * toolbar has one box, and every narrowing behaviour hangs off whether
-       * this is blank.
-       */
       const [query, setQuery] = useState('');
-
-      /** The tag being typed for one package: { name, text, color }. */
       const [tagDraft, setTagDraft] = useState(null);
 
-      // A preset menu stays open until something is chosen. Clicking anywhere
-      // outside closes it, which is what every menu on the web does and saves the
-      // user a second click on the button that opened it.
       useEffect(() => {
-        if (!presetMenu) return undefined;
+        if (!presetMenu && !groupMenu) return undefined;
         const close = (event) => {
           const target = event.target;
-          if (target instanceof Element && target.closest('.pgv-menu-wrap')) return;
+          if (target instanceof Element && (target.closest('.pgv-menu-wrap') || target.closest('.pgv-gmenu-wrap'))) return;
           setPresetMenu(null);
+          setGroupMenu(null);
         };
         document.addEventListener('mousedown', close);
         return () => document.removeEventListener('mousedown', close);
-      }, [presetMenu]);
+      }, [presetMenu, groupMenu]);
 
-      // Open/closed state lives only in this component: nothing is persisted,
-      // so reopening the tab always starts fully collapsed.
       const [openGroups, setOpenGroups] = useState({});
 
       const layoutRef = useRef(EMPTY);
       const saveTimer = useRef(null);
 
-      /** Save after a short pause so dragging does not spam the route. */
       const scheduleSave = useCallback((next) => {
         layoutRef.current = next;
         if (saveTimer.current) clearTimeout(saveTimer.current);
@@ -541,7 +768,6 @@ window.__ModuleLoader__.load({
         });
       }, [scheduleSave]);
 
-      /** Read the real plugin inventory and enablement. */
       const readInventory = useCallback(async () => {
         const remote = pluginManagerRemote();
         if (!remote) {
@@ -549,6 +775,8 @@ window.__ModuleLoader__.load({
           return;
         }
         try {
+          // The bundle list has to arrive first: only it says which rows DSH can
+          // update from a registry, and that is what the version probe asks about.
           const [bundleRes, pluginRes] = await Promise.all([
             remote.listBundles(),
             remote.listPlugins(),
@@ -572,6 +800,38 @@ window.__ModuleLoader__.load({
           setNotice({ kind: 'error', text: String(error?.message ?? error) });
         }
       }, []);
+
+      /**
+       * Ask the registry which of the installed plugins have a newer version.
+       *
+       * Only ever runs when the user asks: every update check is one network round
+       * trip per updatable bundle, and running it on page load made a slow registry
+       * look like a slow page. The result is kept in `updateMap` until the next
+       * explicit check, so badges never shift under the user's hands.
+       */
+      const probeUpdates = useCallback(async (silent) => {
+        const remote = pluginManagerRemote();
+        if (!remote) return;
+        setUpdatePhase('probing');
+        setUpdateProgress({ done: 0, total: 0, found: 0 });
+        try {
+          const probe = await probeRemoteUpdates(remote, bundles, (done, total, found) => {
+            setUpdateProgress({ done, total, found });
+          });
+          setUpdateMap(probe?.map && typeof probe.map === 'object' ? probe.map : {});
+          setUpdatePhase('done');
+          if (!silent) {
+            const found = Object.keys(probe?.map ?? {}).length;
+            setNotice(found > 0
+              ? { kind: 'ok', text: `检查完成：${found} 个插件可以更新。` }
+              : { kind: 'ok', text: '检查完成：都是最新版。' });
+          }
+        } catch {
+          setUpdateMap({});
+          setUpdatePhase('done');
+          if (!silent) setNotice({ kind: 'warn', text: '检查更新时没能问通官方仓库，稍后再试。' });
+        }
+      }, [bundles]);
 
       useEffect(() => {
         let alive = true;
@@ -617,24 +877,103 @@ window.__ModuleLoader__.load({
         return map;
       }, [bundles]);
 
+      const updateInfoOf = useCallback(
+        (bundle) => {
+          const info = extractUpdateInfo(bundle, updateMap);
+          if (!info) return null;
+          // "Ignore this update" is stored as package -> the exact version that was
+          // skipped, so a later release (a different `latest`) shows up again.
+          const ignored = (layout.ignores ?? {})[bundle.name];
+          if (ignored && ignored === info.latest) return { ...info, ignored: true };
+          return info;
+        },
+        [updateMap, layout.ignores],
+      );
+
+      /** Everything the user can act on: newer version, not swept under the rug. */
+      const pendingUpdates = useCallback(
+        (list) => list
+          .map((bundle) => ({ bundle, info: updateInfoOf(bundle) }))
+          .filter((entry) => entry.info && !entry.info.ignored),
+        [updateInfoOf],
+      );
+
       /**
-       * Why a bundle cannot be switched from this view, or null when it can.
+       * Update one bundle through the official `pluginManager.updateBundle`, which
+       * needs the exact target version and the registry that answered
+       * `listVersions` — exactly what the probe already recorded. The official page
+       * treats `failed` and `cancelled` as the only unhappy endings.
        *
-       * Order matters: the first rule is a hard-coded safety rule, the rest come
-       * from official inventory fields.
-       *
-       *   SELF — this plugin's own package. A page must never switch itself off:
-       *     the click would stop the plugin drawing the page, the tab would keep
-       *     pointing at a stopped plugin, and the Host would need a restart.
-       *   availability 'missing' — the entry names a package that is not installed,
-       *     so there is nothing to enable; the official page offers install instead.
-       *   readOnlyReason 'management-required' — the Host owns this row; a plain
-       *     on/off is refused.
-       *   readOnlyReason 'unaddressable' — no Loader entry to address.
-       *
-       * An installation bundle marked `optional` stays switchable: the official
-       * page enables and disables exactly those.
+       * Returns the outcome instead of writing a notice, so a batch run can collect
+       * one line per plugin and decide what to say at the end.
        */
+      const applyUpdate = useCallback(async (bundleName) => {
+        const info = updateInfoOf(bundleByName.get(bundleName) ?? { name: bundleName });
+        if (!info?.latest) {
+          return { ok: false, reason: '没查到它该升到哪个版本，请重新检查更新。' };
+        }
+        return installBundleVersion(bundleName, info.latest, info.registry, null);
+      }, [bundleByName, updateInfoOf]);
+
+      // The queue outlives this component (see `updateSession` above), so the
+      // report is read back on mount instead of being rebuilt from local state.
+      const [batch, setBatch] = useState(() => readUpdateSession());
+      const [batchOpen, setBatchOpen] = useState(true);
+      const [copied, setCopied] = useState(null);
+      const wasRunning = useRef(updateSession.running);
+
+      useEffect(() => {
+        const watcher = (snapshot) => {
+          setBatch(snapshot);
+          // A run that finished while this panel was closed still needs the list
+          // refreshed: the versions were installed, but nothing here re-read them.
+          const running = Boolean(snapshot?.running);
+          if (wasRunning.current && !running) readInventory();
+          wasRunning.current = running;
+        };
+        updateWatchers.add(watcher);
+        watcher(readUpdateSession());
+        return () => {
+          updateWatchers.delete(watcher);
+        };
+      }, [readInventory]);
+
+      /** Drop one finished entry from the badge list so the count stays honest. */
+      const clearFromUpdateMap = useCallback((bundleName) => {
+        setUpdateMap((prev) => {
+          if (!prev || !(bundleName in prev)) return prev;
+          const next = { ...prev };
+          delete next[bundleName];
+          return next;
+        });
+      }, []);
+
+      const updateBundle = useCallback(async (bundleName) => {
+        const info = updateInfoOf(bundleByName.get(bundleName) ?? { name: bundleName });
+        if (!info?.canDirectUpdate) {
+          if (openPackage) openPackage(bundleName);
+          return;
+        }
+        setUpdating((prev) => ({ ...prev, [bundleName]: true }));
+        setNotice(null);
+        const result = await applyUpdate(bundleName);
+        setUpdating((prev) => { const next = { ...prev }; delete next[bundleName]; return next; });
+        if (!result.ok) {
+          setNotice({ kind: 'error', text: `更新「${bundleName}」失败：${result.reason}` });
+          return;
+        }
+        // The row's own badge is dropped right away instead of waiting for a full
+        // re-probe: a finished plugin should stop advertising an update instantly.
+        clearFromUpdateMap(bundleName);
+        setBundles((prev) => prev.map((bundle) => (
+          bundle.name === bundleName ? { ...bundle, version: result.to } : bundle
+        )));
+        setNotice({
+          kind: result.note === '重启 DSH 后生效' ? 'warn' : 'ok',
+          text: `「${bundleName}」已更新到 ${result.to}${result.note ? `，${result.note}` : ''}。`,
+        });
+      }, [applyUpdate, bundleByName, clearFromUpdateMap, openPackage, updateInfoOf]);
+
       const lockReasonOf = useCallback((bundle) => {
         if (!bundle) return null;
         if (bundle.name === SELF_PACKAGE) {
@@ -668,11 +1007,30 @@ window.__ModuleLoader__.load({
         return null;
       }, []);
 
-      /**
-       * Descriptive tags shown beside a plugin's name. A badge only says where a
-       * plugin comes from or that it cannot be switched; `lockReasonOf` alone
-       * decides the switching rule, so "official" never implies "locked".
-       */
+      function componentPartsOf(bundle) {
+        const all = Array.isArray(bundle?.rows) ? bundle.rows : [];
+        const addressable = all.filter((row) => (
+          row
+          && typeof row.entryId === 'string'
+          && row.readOnlyReason !== 'management-required'
+          && row.readOnlyReason !== 'unaddressable'
+        ));
+        if (addressable.length === 0) return null;
+        const sleeping = addressable.filter((row) => !pluginRows[row.entryId]?.enabled);
+        return {
+          total: addressable.length,
+          on: addressable.length - sleeping.length,
+          sleeping,
+        };
+      }
+
+      function healthOf(on, total) {
+        if (total === 0) return 'empty';
+        if (on === total) return 'all';
+        if (on === 0) return 'none';
+        return 'partial';
+      }
+
       const badgesOf = useCallback((bundle) => {
         if (!bundle) return [];
         const badges = [];
@@ -702,18 +1060,6 @@ window.__ModuleLoader__.load({
           });
         }
 
-        /*
-         * Component health, always shown when measurable.
-         *
-         * A single-part plugin (1/1) is dimmed rather than dropped: "组件 1/1"
-         * repeated on every row is noise, so it stays visible but quiet, keeping
-         * the column aligned while attention goes to the ones that differ.
-         *
-         * Three colours, same rule as the group header: green when every part is
-         * running, amber when some are missing, red when none are. Red on a
-         * switched-off plugin is expected rather than alarming, so it is styled
-         * as "off" instead — the plugin is merely not running.
-         */
         const parts = componentPartsOf(bundle);
         if (parts) {
           const health = healthOf(parts.on, parts.total);
@@ -735,23 +1081,8 @@ window.__ModuleLoader__.load({
           });
         }
         return badges;
-      }, [lockReasonOf, componentPartsOf]);
+      }, [lockReasonOf, pluginRows]);
 
-      /**
-       * The bundles this view lists.
-       *
-       * Excluded on purpose:
-       *   - kernel bundles (readOnlyReason 'management-required'): DSH's own core.
-       *     They cannot be switched, so grouping them achieves nothing, and there
-       *     are ~90 of them behind dsh-base alone.
-       *   - unaddressable rows: nothing to switch.
-       *   - OTHER RUN SHAPES of DSH: acp-app, headless, sdk-app, sdk-minimal ship
-       *     as alternative hosts (CLI, SDK, automation). This desktop profile does
-       *     not run them, so they are not plugins of this profile at all. They are
-       *     not marked `official`, so they are matched by name below.
-       *
-       * Everything else is listed, with a badge saying what it is.
-       */
       const OTHER_RUN_SHAPES = new Set([
         '@deepseek-ai/dsh-acp-app',
         '@deepseek-ai/dsh-headless',
@@ -768,7 +1099,6 @@ window.__ModuleLoader__.load({
         return true;
       }), [bundles]);
 
-      /** Bundles that are installed and switchable; the rest get a 未安装 badge. */
       const assignable = listed;
 
       const groupedNames = useMemo(() => {
@@ -784,16 +1114,6 @@ window.__ModuleLoader__.load({
         [assignable, groupedNames],
       );
 
-      /**
-       * Members of every locked group.
-       *
-       * A lock means "this roster stays as it is", so it has to hold against
-       * every way a plugin can be moved — the group's own "add" picker, a drag,
-       * the ungrouped "assign to" menu. Filtering on the *target* group alone is
-       * what used to let a locked group be emptied: the move was legal because
-       * the destination was unlocked, and the removal from the locked source
-       * was never checked. This set is the source side of that check.
-       */
       const lockedGroupMembers = useMemo(() => {
         const set = new Set();
         for (const group of groups) {
@@ -803,80 +1123,90 @@ window.__ModuleLoader__.load({
         return set;
       }, [groups]);
 
-      /**
-       * Reconcile a bundle against the live component rows.
-       *
-       * A bundle that reports `enabled: true` can still have pieces that never
-       * started: they sit in the patch layer but are switched off, or they failed
-       * to mount. `listBundles()` alone cannot show that, so this reads the
-       * bundle's `rows`, looks each one up in `listPlugins()` by `entryId`, and
-       * counts how many are actually on.
-       *
-       * Rows without an `entryId` are skipped rather than guessed: those belong to
-       * a composition this profile does not address, so there is no live state to
-       * compare and a wrong count would be worse than no count.
-       *
-       * Returns null when there is nothing to reconcile (no rows, or none
-       * addressable), so the view can stay quiet instead of showing "0/0".
-       */
-      function componentPartsOf(bundle) {
-        const all = Array.isArray(bundle?.rows) ? bundle.rows : [];
-        // Rows without an entryId have no live Loader entry here, and rows owned
-        // by the Host cannot be switched, so neither can be judged. Counting them
-        // would brand a healthy plugin as broken; they are left out entirely.
-        const addressable = all.filter((row) => (
-          row
-          && typeof row.entryId === 'string'
-          && row.readOnlyReason !== 'management-required'
-          && row.readOnlyReason !== 'unaddressable'
-        ));
-        if (addressable.length === 0) return null;
-        const sleeping = addressable.filter((row) => !pluginRows[row.entryId]?.enabled);
-        return {
-          total: addressable.length,
-          on: addressable.length - sleeping.length,
-          sleeping,
-        };
-      }
-
-      /** Which groups are currently open, from in-memory state only. */
       const isOpen = useCallback((id) => Boolean(openGroups[id]), [openGroups]);
 
-      /**
-       * Third-party count, for the toolbar.
-       *
-       * "Third party" here means: not shipped by DeepSeek. The `official` flag is
-       * the only reliable marker — it is false for DSH's own run shapes too, so
-       * those are filtered by name before counting, exactly as `listed` does.
-       * Local packages (`@local/…`) are third party, which is what the user asked
-       * for: things they installed or wrote themselves.
-       */
       const thirdPartyCount = useMemo(
         () => listed.filter((bundle) => bundle.official !== true).length,
         [listed],
       );
 
-      /**
-       * A three-way health verdict for one ratio: 'all' | 'partial' | 'none'.
-       * Shared by the group header and the component badge so the same numbers
-       * always mean the same colour.
-       */
-      function healthOf(on, total) {
-        if (total === 0) return 'empty';
-        if (on === total) return 'all';
-        if (on === 0) return 'none';
-        return 'partial';
-      }
+      const updatableCount = useMemo(
+        () => pendingUpdates(listed).length,
+        [listed, pendingUpdates],
+      );
+
+      /** Newer versions that exist but were explicitly skipped by the user. */
+      const ignoredCount = useMemo(
+        () => listed.filter((bundle) => Boolean(updateInfoOf(bundle)?.ignored)).length,
+        [listed, updateInfoOf],
+      );
+
+      /** Skip this exact release: a newer one brings the badge back. */
+      const ignoreUpdate = useCallback((bundleName, version) => {
+        if (!bundleName || !version) return;
+        applyLayout((prev) => ({
+          ...prev,
+          ignores: { ...(prev.ignores ?? {}), [bundleName]: version },
+        }));
+      }, [applyLayout]);
+
+      const unignoreUpdate = useCallback((bundleName) => {
+        if (!bundleName) return;
+        applyLayout((prev) => {
+          const next = { ...(prev.ignores ?? {}) };
+          delete next[bundleName];
+          return { ...prev, ignores: next };
+        });
+      }, [applyLayout]);
 
       /**
-       * Roll the group's members up into one component-level tally.
+       * Update every plugin with a pending update, one after another.
        *
-       * The header already counts whole plugins; this counts what those plugins
-       * are made of, because a group can read "5/5 enabled" while several of its
-       * members are running half their parts. Each member contributes only when
-       * `componentPartsOf` can measure it, so groups of mixed kinds still total
-       * something honest instead of counting nothing as a failure.
+       * The queue itself runs in `runUpdateQueue`, outside React, so leaving the
+       * panel does not kill it: switching tabs used to unmount this view, drop
+       * every piece of progress, and make a running install look like it failed.
+       * Everything below only decides *what* to enqueue and then records results.
        */
+      const updateAll = useCallback(async () => {
+        if (updateSession.running) return;
+        const pending = pendingUpdates(listed);
+        const queue = pending.filter((entry) => entry.info.canDirectUpdate);
+        if (queue.length === 0) {
+          setNotice({
+            kind: 'warn',
+            text: pending.length > 0
+              ? '有更新的插件都得去官方详情页更新，这里没有能直接更新的。'
+              : '没有可更新的插件。',
+          });
+          return;
+        }
+        const items = queue.map((entry) => ({
+          name: entry.bundle.name,
+          label: labelOf(entry.bundle, entry.bundle.name),
+          from: entry.info.current,
+          to: entry.info.latest,
+          registry: entry.info.registry,
+        }));
+        setBatchOpen(true);
+        setNotice(null);
+
+        await runUpdateQueue(items);
+
+        // Pick the fresh versions out of the report and drop their badges; a full
+        // re-read follows once, because everything above already came from DSH and
+        // re-querying between items would flicker the whole page.
+        const installed = new Map(
+          updateSession.entries.filter((row) => row.ok).map((row) => [row.name, row.to]),
+        );
+        for (const name of installed.keys()) clearFromUpdateMap(name);
+        if (installed.size > 0) {
+          setBundles((prev) => prev.map((bundle) => (
+            installed.has(bundle.name) ? { ...bundle, version: installed.get(bundle.name) } : bundle
+          )));
+        }
+        await readInventory();
+      }, [clearFromUpdateMap, listed, pendingUpdates, readInventory]);
+
       function componentTallyOf(memberNames) {
         let on = 0;
         let total = 0;
@@ -931,30 +1261,6 @@ window.__ModuleLoader__.load({
         }
       }, []);
 
-      /**
-       * Enable or disable every manageable plugin in one group, one Remote
-       * call each, in the direction the caller passes (`enabled`).
-       *
-       * The plan is built from the group's members, narrowed so that "one click
-       * for the whole group" cannot become a back door around the security
-       * boundaries:
-       *   - the group itself is locked: the lock means "leave this alone", so
-       *     the render layer disables the button and this returns as a second
-       *     guard;
-       *   - a member of any other locked group is skipped — the lock is not
-       *     worked around by naming it twice;
-       *   - a member this view cannot switch (`lockReasonOf` set) or one that
-       *     is missing from the inventory is skipped rather than failed;
-       *   - a member already in the requested state is left alone, so a second
-       *     click is a harmless no-op.
-       *
-       * Calls are sequential on purpose: the official API writes through a patch
-       * file per call, and firing them in parallel is how a half-applied batch
-       * happens. Each success flips that bundle's `enabled` optimistically, so
-       * dots and the group count move as the loop runs; one read at the end
-       * reconciles the view with the real
-       * state instead of only the optimistic one.
-       */
       const batchSetInGroup = useCallback(async (group, enabled) => {
         const remote = pluginManagerRemote();
         if (!remote) {
@@ -962,13 +1268,6 @@ window.__ModuleLoader__.load({
           return;
         }
         if (!group || group.locked) return;
-        /*
-         * A manual bulk click, unlike a preset restore, DOES honour group locks:
-         * a lock exists to stop an accidental click from flipping something that
-         * was carefully set up, and this button is exactly such a click. Members
-         * of any other locked group are skipped too — the lock must not be
-         * worked around by naming the plugin twice.
-         */
         const lockedMembers = new Set();
         for (const other of groups) {
           if (!other.locked) continue;
@@ -1022,56 +1321,17 @@ window.__ModuleLoader__.load({
         if (failed > 0) parts.push(`${failed} 个没改成（可能被更高优先级覆盖，或用不了）`);
         if (restart) parts.push('部分改动要重启 DSH 才完全生效');
         setNotice({ kind: failed > 0 ? 'warn' : 'ok', text: parts.join('，') + '。' });
-        // Re-read the official inventory so the dots and counts settle on the
-        // real state instead of only the optimistic one.
         await readInventory();
       }, [bundleByName, groups, lockReasonOf, readInventory]);
 
       // ------------------------------------------------------------- presets
 
-      /**
-       * The bundles a preset may record and restore switches for.
-       *
-       * This answers ONE question: can this plugin be switched through the
-       * official plugin manager at all? Excluded, and why each one matters:
-       *   - this plugin itself: restoring it to "off" would kill the page doing
-       *     the restoring, leaving the tab pointing at a stopped plugin.
-       *   - `lockReasonOf(bundle)` set: missing packages, kernel rows the Host
-       *     owns and unaddressable rows cannot be switched at all, so a preset
-       *     that "restored" them would lie about what happened.
-       *
-       * A locked GROUP is deliberately NOT part of this filter.
-       *
-       * A group lock is a guard against accidental clicking: it greys out the
-       * per-row switch and the group's bulk enable/disable buttons so a stray
-       * click cannot flip something that was carefully set up. A preset snapshot
-       * is not a stray click — it is the user explicitly asking to put the page
-       * back the way it was. Excluding locked members here meant that a user who
-       * locked everything (the safest possible layout, and the one most worth
-       * snapshotting) saved a preset with an EMPTY switch map, so restoring it
-       * could only rebuild the grouping and could never turn a single plugin back
-       * on. Locking talks about the UI surface; this function talks about API
-       * capability; the two must not be mixed.
-       */
       const presetScope = useCallback(() => listed.filter((bundle) => (
         bundle?.name
         && bundle.enabled !== undefined
         && !lockReasonOf(bundle)
       )), [listed, lockReasonOf]);
 
-      /**
-       * Everything a preset records.
-       *
-       * A preset is a full snapshot of "how the plugin page was": the switches,
-       * the grouping, the component switches, and the user's notes and tags.
-       * Restoring it must bring all of that back — a plugin that was on when the
-       * slot was saved has to be on again afterwards. That is the whole point of
-       * the feature, and the progress bar exists exactly because restoring a
-       * busy preset means enabling a lot of plugins one Remote call at a time.
-       *
-       * Components are keyed by `entryId` rather than `rowId`: rowIds are local
-       * to a bundle, entryIds are what `setPluginEnabled` actually takes.
-       */
       const snapshotOf = useCallback(() => {
         const states = {};
         const components = {};
@@ -1086,25 +1346,11 @@ window.__ModuleLoader__.load({
             components[row.entryId] = Boolean(live.enabled);
           }
         }
-        /*
-         * `present` records every plugin that exists on this page, which is a
-         * different set from `states`.
-         *
-         * `states` only covers what a preset is allowed to switch: this plugin
-         * itself and unswitchable rows (kernel, missing, unaddressable) never
-         * appear there. Rebuilding the grouping from `states` alone would then
-         * treat those very members as "did not exist when the snapshot was
-         * taken" and drop them out of their groups — which is how applying a
-         * preset used to scatter most of a locked layout into 未分组. Presence
-         * and switchability are separate questions; this field answers presence.
-         */
         const present = Object.fromEntries(listed.filter((bundle) => bundle?.name).map((bundle) => [bundle.name, true]));
         return {
           present,
           states,
           components,
-          // The group structure is copied by value, not referenced, so editing the
-          // groups afterwards cannot retroactively rewrite a saved preset.
           groups: (layout.groups ?? []).map((group) => ({
             id: group.id,
             name: group.name,
@@ -1116,9 +1362,15 @@ window.__ModuleLoader__.load({
           notes: { ...(layout.notes ?? {}) },
           tags: JSON.parse(JSON.stringify(layout.tags ?? {})),
         };
-      }, [componentPartsOf, layout.groups, layout.notes, layout.order, layout.tags, pluginRows, presetScope, listed]);
+      }, [layout.groups, layout.notes, layout.order, layout.tags, pluginRows, presetScope, listed]);
 
-      /** Save the current switches, grouping, notes and tags. */
+      function presetLabel(preset, slot) {
+        if (preset?.name) return `预设「${preset.name}」`;
+        const ids = Object.keys(layout.presets ?? {});
+        const at = ids.indexOf(slot);
+        return `预设 ${at >= 0 ? at + 1 : '?'}`;
+      }
+
       const savePreset = useCallback((slot) => {
         const snap = snapshotOf();
         const count = Object.keys(snap.states).length;
@@ -1138,8 +1390,6 @@ window.__ModuleLoader__.load({
           },
         }));
         const onCount = Object.values(snap.states).filter(Boolean).length;
-        // The write above keeps an existing name (`?? ''`), so the label read
-        // from the current layout is also the label after the save.
         const kept = (layout.presets ?? {})[slot];
         setNotice({
           kind: 'ok',
@@ -1151,22 +1401,6 @@ window.__ModuleLoader__.load({
         return true;
       }, [applyLayout, layout.presets, snapshotOf]);
 
-      /**
-       * Restore one slot: plugin switches, component switches, grouping, notes
-       * and tags. Three passes, in this order, because the later ones depend on
-       * the earlier ones being settled:
-       *
-       *   1. plugin switches — the bulk of the work, one Remote call each
-       *   2. component switches — only for bundles the preset leaves ON, since a
-       *      disabled bundle has no running parts to restore
-       *   3. group structure + notes + tags — local data, applied last
-       *
-       * The progress bar is driven by the real work, not by a timer: every single
-       * Remote call advances it, so restoring a preset that turns on thirty
-       * plugins shows thirty steps instead of a frozen panel. Remote calls are
-       * sequential on purpose — the official API writes through a patch file per
-       * call, and firing them all at once is how a half-applied preset happens.
-       */
       const applyPreset = useCallback(async (slot) => {
         const preset = (layout.presets ?? {})[slot];
         if (!preset) return;
@@ -1176,7 +1410,6 @@ window.__ModuleLoader__.load({
           return;
         }
 
-        // --- pass 1: plugin switches -------------------------------------
         const scope = presetScope();
         const switchPlan = [];
         for (const bundle of scope) {
@@ -1185,14 +1418,9 @@ window.__ModuleLoader__.load({
           switchPlan.push(bundle.name);
         }
 
-        // --- pass 2: component switches ----------------------------------
-        // Only rows we can address, only bundles the preset leaves on, and only
-        // where the live row disagrees with the snapshot.
         const componentPlan = [];
         for (const bundle of scope) {
           if (!(bundle.name in preset.states)) continue;
-          // A bundle that will end up off is skipped: its parts are off by
-          // definition, and waking one up under a disabled parent does nothing.
           if (preset.states[bundle.name] !== true) continue;
           for (const row of (bundle.rows ?? [])) {
             if (!row || typeof row.entryId !== 'string') continue;
@@ -1211,13 +1439,6 @@ window.__ModuleLoader__.load({
         const hasAnnotations = Object.keys(notes).length > 0 || Object.keys(tags).length > 0;
         const total = switchPlan.length + componentPlan.length;
 
-        /*
-         * "Nothing to do" has to be judged on the whole preset, not just the
-         * switches: a slot whose grouping and notes already match should say so
-         * instead of reporting "changed 0 switches" as if it had worked through
-         * a list. Comparing the saved layout against the live one here keeps the
-         * message honest.
-         */
         const layoutAlreadyMatches = !snapGroups || (
           (layout.groups ?? []).length === snapGroups.length
           && snapGroups.every((saved, index) => {
@@ -1240,7 +1461,6 @@ window.__ModuleLoader__.load({
           return;
         }
 
-        // --- confirm before doing anything destructive -------------------
         const willTurnOn = switchPlan.filter((name) => preset.states[name] === true).length;
         const willTurnOff = switchPlan.length - willTurnOn;
         if (snapGroups || total > 0) {
@@ -1264,7 +1484,6 @@ window.__ModuleLoader__.load({
         setApplying({ slot, done: 0, total, label: '', phase: 'switches' });
         setNotice(null);
 
-        /** Yield to the browser so the progress bar actually paints. */
         const tick = () => new Promise((resolve) => setTimeout(resolve, 16));
         const step = (label) => setApplying((prev) => (prev
           ? { ...prev, done: prev.done + 1, label }
@@ -1274,7 +1493,6 @@ window.__ModuleLoader__.load({
         let failed = 0;
         let restart = false;
 
-        // --- pass 1: plugin switches, one Remote call each ---------------
         for (const name of switchPlan) {
           const bundle = bundleByName.get(name);
           const shown = bundle ? labelOf(bundle, name) : name;
@@ -1302,7 +1520,6 @@ window.__ModuleLoader__.load({
           }
         }
 
-        // --- pass 2: component switches ----------------------------------
         for (const item of componentPlan) {
           setApplying((prev) => (prev
             ? { ...prev, phase: 'components', label: `${item.on ? '启用' : '停用'}「${item.bundle}」的组件` }
@@ -1327,13 +1544,6 @@ window.__ModuleLoader__.load({
           }
         }
 
-        // --- pass 3: group structure, then notes and tags ----------------
-        /*
-         * Rebuild the grouping from the snapshot, but drop every member that did
-         * not exist when the snapshot was taken. Those plugins keep no
-         * membership, which is exactly how they end up in 未分组 — the page
-         * derives that section from "listed but not in any group".
-         */
         const known = presenceOf(preset);
         let keptOut = 0;
         const nextGroups = [];
@@ -1363,14 +1573,11 @@ window.__ModuleLoader__.load({
         });
         setOpenGroups({});
 
-        // --- hold the bar long enough to read, then retire it -----------
         const minVisible = total > 0 ? 0 : 520;
         const remaining = minVisible - (Date.now() - startedAt);
         if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
         setApplying(null);
 
-        // Re-read the official inventory so the dots and counts settle on the
-        // real state instead of only the optimistic one.
         await readInventory();
 
         const parts = [`已恢复${presetLabel(preset, slot)}：改了 ${changed} 处开关`];
@@ -1387,10 +1594,6 @@ window.__ModuleLoader__.load({
         presetScope, readInventory,
       ]);
 
-      /**
-       * What restoring a slot would change, without changing anything. Used by
-       * the menu so the label says how much work a click is worth.
-       */
       const presetImpact = useCallback((preset) => {
         if (!preset) return null;
         const scope = presetScope();
@@ -1416,22 +1619,6 @@ window.__ModuleLoader__.load({
         };
       }, [pluginRows, presetScope]);
 
-      /**
-       * Name a preset for display: its custom name, else its position.
-       *
-       * v0.4: the fallback is the 1-based position in the current preset order,
-       * not a hard-coded mapping from p1/p2. The position is a display detail
-       * only — the id stays stable, so reordering or deleting never breaks a
-       * saved preset.
-       */
-      function presetLabel(preset, slot) {
-        if (preset?.name) return `预设「${preset.name}」`;
-        const ids = Object.keys(layout.presets ?? {});
-        const at = ids.indexOf(slot);
-        return `预设 ${at >= 0 ? at + 1 : '?'}`;
-      }
-
-      /** Rename one slot (empty clears back to the default label). */
       const renamePreset = useCallback((slot, name) => {
         applyLayout((prev) => {
           const current = (prev.presets ?? {})[slot];
@@ -1446,16 +1633,6 @@ window.__ModuleLoader__.load({
         });
       }, [applyLayout]);
 
-      /**
-       * Create a preset from the CURRENT state (v0.4).
-       *
-       * Creating from what is on screen is what makes the button useful right
-       * away: click it, name it, and you have a third preset that matches how
-       * things look now. An empty husk would only be a slot to fill later, which
-       * is what "存为预设" already does for an existing preset.
-       *
-       * Returns the new id so the caller can immediately open its rename box.
-       */
       const createPreset = useCallback((name) => {
         const snap = snapshotOf();
         const count = Object.keys(snap.states).length;
@@ -1484,7 +1661,6 @@ window.__ModuleLoader__.load({
         return id;
       }, [applyLayout, layout.presets, snapshotOf]);
 
-      /** Delete a preset. The plugins it describes are NOT touched. */
       const deletePreset = useCallback((slot) => {
         const id = String(slot ?? '');
         if (!id) return;
@@ -1496,17 +1672,8 @@ window.__ModuleLoader__.load({
         setNotice({ kind: 'ok', text: '预设已删除。插件开关和分组没有变动。' });
       }, [applyLayout]);
 
-      /**
-       * The inline name box, shared by "rename one" and "create one".
-       *
-       * Rendered inside `.pgv-menu-wrap`, which is the subtree the
-       * outside-click handler ignores — so typing into it does not close the
-       * menu on the first mousedown.
-       */
       function presetEditRow() {
         if (!presetEdit) return null;
-        // ⚠️ 变量名不能叫 editing —— 组件里已有一个 editing 是「分组改名」用的，
-        //    同名会在闭包里遮蔽掉那个，改分组名字时会读到预设的草稿。
         const box = presetEdit;
         const commit = () => {
           if (box.mode === 'create') {
@@ -1522,7 +1689,7 @@ window.__ModuleLoader__.load({
         return h('div', { key: 'edit', className: 'pgv-menu-edit' }, [
           h('input', {
             key: 'in',
-            className: 'pgv-input pgv-menu-editinput',
+            className: 'pgv-menu-editinput',
             value: box.value,
             autoFocus: true,
             maxLength: 20,
@@ -1543,7 +1710,6 @@ window.__ModuleLoader__.load({
         ]);
       }
 
-      /** One "＋ 新建预设" row, the last line of both preset menus. */
       function presetCreateRow() {
         if (presetEdit?.mode === 'create') return presetEditRow();
         return h('button', {
@@ -1585,11 +1751,6 @@ window.__ModuleLoader__.load({
 
       const removeGroup = useCallback((id) => {
         applyLayout((prev) => {
-          /*
-           * Deleting a locked group would also dump its members into
-           * 未分组 — a membership change wearing a different hat. The header
-           * button is already disabled, so this is the second guard.
-           */
           const target = (prev.groups ?? []).find((group) => group.id === id);
           if (!target || target.locked) return prev;
           return {
@@ -1606,7 +1767,6 @@ window.__ModuleLoader__.load({
         });
       }, [applyLayout]);
 
-      /** Open or close one group; memory only, nothing to save. */
       const toggleOpen = useCallback((id) => {
         setOpenGroups((prev) => {
           const next = { ...prev };
@@ -1616,13 +1776,6 @@ window.__ModuleLoader__.load({
         });
       }, []);
 
-      /**
-       * Expand or collapse every group from the single toolbar button.
-       *
-       * `collapse` true clears the map; false fills it. Either way the result is
-       * one object, so a partially mixed page snaps to one extreme rather than
-       * flipping each group individually.
-       */
       const toggleAll = useCallback((collapse) => {
         if (collapse) {
           setOpenGroups({});
@@ -1633,10 +1786,6 @@ window.__ModuleLoader__.load({
         setOpenGroups(all);
       }, [groups]);
 
-      /**
-       * Lock or unlock one group. A locked group keeps its position and its
-       * members in place, and its plugins cannot be started or stopped.
-       */
       const toggleLock = useCallback((id) => {
         applyLayout((prev) => ({
           ...prev,
@@ -1646,10 +1795,6 @@ window.__ModuleLoader__.load({
         }));
       }, [applyLayout]);
 
-      /**
-       * Save or clear one plugin's note. An empty or whitespace-only note is
-       * removed from the map, so the plugin falls back to its own description.
-       */
       const setNote = useCallback((bundleName, text) => {
         applyLayout((prev) => {
           const notes = { ...(prev.notes ?? {}) };
@@ -1660,14 +1805,6 @@ window.__ModuleLoader__.load({
         });
       }, [applyLayout]);
 
-      /**
-       * Replace one plugin's tag list.
-       *
-       * This is the whole interface for tags: no Host method and no separate
-       * store. The list lands in `plugin-groups.json` under `tags` as
-       * `{ "pkg": [{ "text": "…", "color": "…" }] }`, so an agent can tag many
-       * plugins by editing that one file — no UI automation, no new API.
-       */
       const setTags = useCallback((bundleName, list) => {
         applyLayout((prev) => {
           const tags = { ...(prev.tags ?? {}) };
@@ -1683,7 +1820,6 @@ window.__ModuleLoader__.load({
         });
       }, [applyLayout]);
 
-      /** Add one tag to a plugin, replacing a tag with the same text. */
       const addTag = useCallback((bundleName, text, color) => {
         const current = (layout.tags ?? {})[bundleName] ?? [];
         const next = current.filter((tag) => tag.text !== text.trim());
@@ -1691,13 +1827,11 @@ window.__ModuleLoader__.load({
         setTags(bundleName, next);
       }, [layout.tags, setTags]);
 
-      /** Remove one tag by its exact text. */
       const removeTag = useCallback((bundleName, text) => {
         const current = (layout.tags ?? {})[bundleName] ?? [];
         setTags(bundleName, current.filter((tag) => tag.text !== text));
       }, [layout.tags, setTags]);
 
-      /** The tag list for one package. */
       const tagsOf = useCallback((bundleName) => (layout.tags ?? {})[bundleName] ?? [], [layout.tags]);
 
       const describeRow = useCallback((bundle, fallbackName) => {
@@ -1708,28 +1842,9 @@ window.__ModuleLoader__.load({
 
       // ------------------------------------------------------------------ search
 
-      /**
-       * Normalised query. `toLowerCase` alone is enough here: the plugin list is
-       * Chinese and ASCII, and folding case is what people expect from a search
-       * box. Leading/trailing spaces are dropped so a stray space never yields
-       * an empty result set — that looks like a bug to the user.
-       */
       const needle = useMemo(() => query.trim().toLowerCase(), [query]);
       const searching = needle.length > 0;
 
-      /**
-       * Everything about one bundle that the search box may match.
-       *
-       * Four groups, deliberately in the order the user thinks of them:
-       *   1. names       — what the row literally says (localised title, package)
-       *   2. note        — the user's own words, usually the most memorable
-       *   3. tags        — the labels they chose ("无损", "高消耗token")
-       *   4. description — the package's own blurb, so a half-remembered
-       *                    purpose still finds the plugin
-       *
-       * Built once per bundle and cached by name, because the same bundle is
-       * asked about by both the group renderer and the ungrouped list.
-       */
       const haystackOf = useCallback((bundle, fallbackName) => {
         const name = bundle?.name ?? fallbackName ?? '';
         const parts = [
@@ -1742,21 +1857,11 @@ window.__ModuleLoader__.load({
         return parts.join('\n').toLowerCase();
       }, [layout.notes, layout.tags]);
 
-      /** Does this bundle match the current query? Always true when not searching. */
       const bundleMatches = useCallback(
         (bundle, fallbackName) => !searching || haystackOf(bundle, fallbackName).includes(needle),
         [searching, haystackOf, needle],
       );
 
-      /**
-       * The members of a group that survive the filter, with the group itself
-       * taken into account.
-       *
-       * A group name match wins over member matches: searching "浏览器" should
-       * reveal that whole group, not just the plugins inside it that happen to
-       * contain the word. That is the difference between finding a *place* and
-       * finding an *item*, and the group heading is a place.
-       */
       const visibleMembersOf = useCallback((group) => {
         const members = (group.members ?? []).filter((name) => groupedNames.has(name));
         if (!searching) return members;
@@ -1767,20 +1872,17 @@ window.__ModuleLoader__.load({
         });
       }, [groupedNames, searching, needle, bundleByName, bundleMatches]);
 
-      /** Group is worth rendering when its own name matches or any member does. */
       const groupVisible = useCallback((group) => {
         if (!searching) return true;
         if ((group.name ?? '').toLowerCase().includes(needle)) return true;
         return visibleMembersOf(group).length > 0;
       }, [searching, needle, visibleMembersOf]);
 
-      /** Ungrouped rows that survive the filter. */
       const visibleUngrouped = useMemo(
         () => (searching ? ungrouped.filter((bundle) => bundleMatches(bundle, bundle.name)) : ungrouped),
         [searching, ungrouped, bundleMatches],
       );
 
-      /** How many plugins the current query actually shows, for the empty state. */
       const matchCount = useMemo(() => {
         if (!searching) return listed.length;
         let n = visibleUngrouped.length;
@@ -1797,23 +1899,13 @@ window.__ModuleLoader__.load({
       }, [searching, listed.length, visibleUngrouped.length, groups, groupedNames,
         bundleByName, bundleMatches, needle]);
 
-      /**
-       * The locked group that currently owns `bundleName`, or null.
-       *
-       * Used to refuse a move instead of silently doing it, and to say which
-       * group's lock is in the way — "nothing happened" with no explanation
-       * reads as a broken button.
-       */
       const lockedOwnerOf = useCallback((bundleName) => (
         groups.find((group) => group.locked && (group.members ?? []).includes(bundleName)) ?? null
       ), [groups]);
 
       const assignTo = useCallback((groupId, bundleName) => {
-        // The source side of the lock: a locked group's roster may not be
-        // raided by assigning its members somewhere else.
         const owner = lockedOwnerOf(bundleName);
         if (owner) {
-          // Already where it belongs: nothing to do, and no need to warn.
           if (owner.id === groupId) {
             setPicker(null);
             return;
@@ -1827,7 +1919,6 @@ window.__ModuleLoader__.load({
         }
         applyLayout((prev) => {
           const target = (prev.groups ?? []).find((group) => group.id === groupId);
-          // A locked group refuses new members, like any other structural change.
           if (!target || target.locked) return prev;
           return {
             ...prev,
@@ -1843,8 +1934,6 @@ window.__ModuleLoader__.load({
       }, [applyLayout, lockedOwnerOf]);
 
       const removeFrom = useCallback((groupId, bundleName) => {
-        // The row hides this control in a locked group, so reaching here means
-        // a stale render or a direct call. The lock still holds.
         const owner = lockedOwnerOf(bundleName);
         if (owner) {
           setNotice({
@@ -1863,13 +1952,12 @@ window.__ModuleLoader__.load({
         }));
       }, [applyLayout, lockedOwnerOf]);
 
-      /** Drop a dragged member onto another member: reorder, or move across groups. */
       const dropMemberOn = useCallback((targetGroupId, targetName) => {
         if (!drag || drag.kind !== 'member') return;
-        // Same source-side guard as assignTo: a drag must not empty a locked
-        // group either. Reordering inside the only locked group cannot happen
-        // because its rows are not draggable, so any hit here is a cross-group
-        // move out of a locked group.
+        // Dropping a row onto itself must be a no-op: the insert below looks the
+        // target up by name, and that name is gone the moment the row is pulled
+        // out, which used to fling the plugin to the end of its own group.
+        if (drag.name === targetName) return;
         const owner = lockedOwnerOf(drag.name);
         if (owner) {
           setNotice({
@@ -1880,8 +1968,6 @@ window.__ModuleLoader__.load({
         }
         applyLayout((prev) => {
           const targetLocked = (prev.groups ?? []).find((group) => group.id === targetGroupId)?.locked;
-          // The destination refuses new members too, matching every other
-          // structural change in a locked group.
           if (targetLocked) return prev;
           const groupsNext = (prev.groups ?? []).map((group) => ({
             ...group,
@@ -1914,76 +2000,76 @@ window.__ModuleLoader__.load({
 
       // ---------------------------------------------------------------- render
 
-      const statusDot = (name, enabled) => h('span', {
-        className: 'pgv-dot' + (busy[name] ? ' is-busy' : enabled ? ' is-on' : ' is-off'),
-        title: enabled ? '已启用' : '已禁用',
-      });
-
-      /**
-       * The enable switch carries its own state as text, so the control reads as
-       * "已启用 / 已禁用" instead of an unexplained slider.
-       *
-       * `guard` is the official read-only verdict for this row, when it has one:
-       * a guarded switch renders locked and refuses clicks, so a plugin the
-       * manager owns can no longer look switchable and then do nothing.
-       */
       const switchFor = (name, enabled, disabled, pending, guard = null) => h('button', {
         type: 'button',
-        className: 'pgv-toggle' + (guard ? ' is-protected' : ''),
+        className: 'pgv-switch' + (guard ? ' is-protected' : '') + (pending ? ' is-busy' : ''),
         role: 'switch',
         'aria-checked': Boolean(enabled),
         'aria-label': guard
           ? `${guard.text}（${enabled ? '当前已启用' : '当前已禁用'}）`
           : enabled ? '已启用，点击禁用' : '已禁用，点击启用',
         'data-on': String(Boolean(enabled)),
-        'data-protected': guard ? 'true' : undefined,
         disabled: Boolean(disabled) || Boolean(guard),
         title: guard
           ? `${guard.text}\n当前状态：${enabled ? '已启用' : '已禁用'}`
-          : enabled ? '点击禁用这个插件' : '点击启用这个插件',
+          : pending ? '处理中…' : enabled ? '已启用，点击禁用' : '已禁用，点击启用',
         onClick: () => { if (!guard) toggleBundle(name, !enabled); },
-      }, [
-        h('span', { key: 'track', className: 'pgv-track' }, h('span', { className: 'pgv-knob' })),
-        h('span', { key: 'text', className: 'pgv-toggle-text' },
-          guard ? '🔒 受保护' : pending ? '处理中…' : enabled ? '已启用' : '已禁用'),
-      ]);
+      }, h('span', { className: 'pgv-switch-thumb' }));
 
       /**
-       * Inline SVG icons replace emoji glyphs on the two icon-only buttons.
-       *
-       * Emoji are coloured by the font, so `color: var(--…)` has no effect on
-       * them; an emoji "tag" button therefore could not take the tag colour.
-       * These SVGs use `currentColor` on every stroke/fill, so the normal CSS
-       * `tone` / `is-on` rules colour them exactly like the text.
+       * The update badge, straight out of the plugin detail page: the installed
+       * version, an arrow, and the newest published one. When DSH can install it
+       * from a registry this button updates in place; otherwise it still shows the
+       * numbers and jumps to the official detail page, where the same update runs.
        */
-      const ICONS = {
-        tag: (size) => h('svg', {
-          width: size, height: size, viewBox: '0 0 16 16', 'aria-hidden': true,
-          fill: 'none', stroke: 'currentColor', 'stroke-width': 1.4,
-          'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      const renderUpdateControl = (bundle, bundleName) => {
+        const info = updateInfoOf(bundle);
+        if (!info) return null;
+        // An ignored release stays visible but quiet: the row says which version it
+        // is, and a click puts it back into the pending count.
+        if (info.ignored) {
+          return h('button', {
+            key: 'update',
+            type: 'button',
+            className: 'pgv-update-pill is-ignored',
+            title: `已忽略 ${info.current} → ${info.latest}，等下一个版本再提醒。点击恢复提醒`,
+            onClick: (event) => {
+              event.stopPropagation();
+              unignoreUpdate(bundleName);
+            },
+          }, [
+            h('span', { key: 't', className: 'pgv-update-ver' }, `已忽略 ${info.latest}`),
+          ]);
+        }
+        const inBatch = Boolean(batch?.running)
+          && Boolean(batch.entries.find((row) => row.name === bundleName && row.state === '更新中'));
+        const isUpdating = Boolean(updating[bundleName]) || inBatch;
+        const tip = `发现新版本：${info.current} → ${info.latest}`
+          + (info.prerelease ? '（预发布版）' : '')
+          + (info.canDirectUpdate ? '（点击直接更新）' : '（点击前往官方详情页更新）');
+        return h('button', {
+          key: 'update',
+          type: 'button',
+          className: 'pgv-update-pill' + (info.canDirectUpdate ? ' is-direct' : ' is-detour'),
+          disabled: isUpdating,
+          title: tip,
+          onClick: (event) => {
+            event.stopPropagation();
+            if (isUpdating) return;
+            if (info.canDirectUpdate) updateBundle(bundleName);
+            else if (openPackage) openPackage(bundleName);
+          },
         }, [
-          h('path', { key: 'p', d: 'M3 3.5h4.2l1.6 1.9h4v6.6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z' }),
-          h('circle', { key: 'c', cx: 6.6, cy: 9.1, r: 1.15 }),
-          h('path', { key: 's', d: 'M7.5 9.9l4.1 3' }),
-        ]),
-        note: (size) => h('svg', {
-          width: size, height: size, viewBox: '0 0 16 16', 'aria-hidden': true,
-          fill: 'none', stroke: 'currentColor', 'stroke-width': 1.4,
-          'stroke-linecap': 'round', 'stroke-linejoin': 'round',
-        }, [
-          h('path', { key: 'b', d: 'M2.5 3.5h11v9h-11z' }),
-          h('path', { key: 'l1', d: 'M5 6.5h6' }),
-          h('path', { key: 'l2', d: 'M5 9h4' }),
-        ]),
+          ICONS.update(11),
+          h('span', { key: 't', className: 'pgv-update-ver' },
+            isUpdating ? '更新中…' : `${info.current} → ${info.latest}`),
+          isUpdating
+            ? null
+            : h('span', { key: 'act', className: 'pgv-update-act' },
+              info.canDirectUpdate ? '更新' : '去详情'),
+        ]);
       };
 
-      /**
-       * A label-capable action button.
-       *
-       * `on` marks the control as currently engaged (its panel is open) and is
-       * styled distinctly. `iconOnly` renders only the glyph — for notes and
-       * tags, `glyph` is an SVG element so the current-colour rules can tint it.
-       */
       const iconButton = (key, glyph, label, options = {}) => h('button', {
         key,
         type: 'button',
@@ -1991,160 +2077,23 @@ window.__ModuleLoader__.load({
           + (options.danger ? ' is-danger' : '')
           + (options.active ? ' is-active' : '')
           + (options.tone ? ` is-${options.tone}` : '')
-          + (options.iconOnly ? ' is-icon-only' : ''),
+          + (options.textOnly ? ' is-text' : ''),
         title: options.title ?? label,
         'aria-label': label,
         disabled: Boolean(options.disabled),
         onClick: options.onClick,
-      }, options.iconOnly
-        ? [h('span', { key: 'g', className: 'pgv-act-glyph' }, glyph)]
-        : [
-          h('span', { key: 'g', className: 'pgv-act-glyph' }, glyph),
-          h('span', { key: 'l', className: 'pgv-act-label' }, label),
-        ]);
+      }, options.textOnly
+        ? [h('span', { key: 'l', className: 'pgv-act-label' }, label)]
+        : options.glyphRight
+          ? [
+            h('span', { key: 'l', className: 'pgv-act-label' }, label),
+            h('span', { key: 'g', className: 'pgv-act-glyph' }, glyph),
+          ]
+          : [
+            h('span', { key: 'g', className: 'pgv-act-glyph' }, glyph),
+            h('span', { key: 'l', className: 'pgv-act-label' }, label),
+          ]);
 
-      function renderMember(group, bundleName) {
-        const bundle = bundleByName.get(bundleName);
-        const enabled = Boolean(bundle?.enabled);
-        const missing = !bundle;
-        const locked = Boolean(group.locked);
-        const guard = lockReasonOf(bundle);
-        const tags = tagsOf(bundleName);
-        const isMarking = marking === bundleName;
-        const row = h('div', {
-          key: 'row',
-          className: 'pgv-row'
-            + (drag?.kind === 'member' && drag.name === bundleName ? ' is-dragging' : '')
-            + (locked ? ' is-locked' : ''),
-          draggable: !missing && !locked,
-          onDragStart: () => { if (!locked) setDrag({ kind: 'member', name: bundleName, groupId: group.id }); },
-          onDragEnd: () => setDrag(null),
-          onDragOver: (event) => {
-            if (locked) return;
-            event.preventDefault();
-            event.stopPropagation();
-          },
-          onDrop: (event) => {
-            if (locked) return;
-            event.preventDefault();
-            event.stopPropagation();
-            dropMemberOn(group.id, bundleName);
-            setDrag(null);
-          },
-        }, [
-          h('span', {
-            key: 'grip',
-            className: 'pgv-grip' + (locked ? ' is-disabled' : ''),
-            title: locked ? '这个分组已锁定，不能拖动' : '按住拖动可排序',
-          }, locked ? '🔒' : '⠿'),
-          h('span', {
-            key: 'dot',
-            className: 'pgv-dot' + (busy[bundleName] ? ' is-busy' : enabled ? ' is-on' : ' is-off'),
-            title: enabled ? '已启用' : '已禁用',
-          }),
-          h('span', { key: 'name', className: 'pgv-name', title: bundleName },
-            h('span', { className: 'pgv-titlerow' }, [
-              h('span', { key: 't', className: 'pgv-title' },
-                missing ? `${bundleName}（未安装）` : labelOf(bundle, bundleName)),
-              ...badgesOf(bundle).map((badge) => h('span', {
-                key: badge.key,
-                className: `pgv-badge is-${badge.kind}` + (badge.quiet ? ' is-quiet' : ''),
-                title: badge.text,
-              }, badge.label)),
-              // User tags sit right after the name. Clicking one removes it, but a
-              // locked group is inert: its tags stay readable and refuse removal,
-              // like every other structural change in that group.
-              h('span', { key: 'tags', className: 'pgv-tags' }, tags.map((tag) => h('span', {
-                key: tag.text,
-                className: 'pgv-tag' + (locked ? ' is-locked' : ''),
-                style: {
-                  '--tag-color': tagColorOf(tag.color),
-                },
-                title: locked ? `标签「${tag.text}」（已锁定，不能删除）` : `点击删除标签「${tag.text}」`,
-                onClick: (event) => {
-                  event.stopPropagation();
-                  if (locked) return;
-                  removeTag(bundleName, tag.text);
-                },
-              }, [
-                h('span', { key: 'dot', className: 'pgv-tag-dot' }),
-                h('span', { key: 'text' }, tag.text),
-              ]))),
-            ]),
-            noting?.name === bundleName
-              ? h('span', { key: 'noteedit', className: 'pgv-noteedit' }, [
-                h('input', {
-                  key: 'input',
-                  className: 'pgv-note-input',
-                  value: noting.text,
-                  autoFocus: true,
-                  placeholder: '写一条中文备注，留空则恢复原始简介',
-                  onChange: (event) => setNoting({ name: bundleName, text: event.target.value }),
-                  onBlur: () => { setNote(bundleName, noting.text); setNoting(null); },
-                  onKeyDown: (event) => {
-                    if (event.key === 'Enter') { setNote(bundleName, noting.text); setNoting(null); }
-                    if (event.key === 'Escape') setNoting(null);
-                  },
-                }),
-              ])
-              : h('span', { key: 'desc', className: 'pgv-id' + ((layout.notes ?? {})[bundleName] ? ' is-note' : '') },
-                describeRow(bundle, bundleName))),
-          // A locked group hides every mutating action, but "详情" is read-only
-          // navigation to the official page, so it stays available.
-          h('span', { key: 'actions', className: 'pgv-actions' }, [
-            openPackage && !missing
-              ? iconButton('open', '↗', '详情', {
-                title: '跳到官方「已安装」页并打开这个插件的详情页',
-                onClick: () => openPackage(bundleName),
-              })
-              : null,
-            ...(locked
-              ? []
-              : [
-                iconButton('mark', ICONS.tag(13), tags.length ? '改标签' : '标签', {
-                  title: tags.length
-                    ? `当前标签：${tags.map((tag) => tag.text).join('、')}（点击修改）`
-                    : '给这个插件加一个带颜色的文字标签（存在 plugin-groups.json，agent 也能改）',
-                  tone: 'tag',
-                  onClick: () => {
-                    setMarking(marking === bundleName ? null : bundleName);
-                    setTagDraft({ name: bundleName, text: '', color: 'blue' });
-                  },
-                }),
-                iconButton('note', ICONS.note(13), (layout.notes ?? {})[bundleName] ? '改备注' : '备注', {
-                  title: (layout.notes ?? {})[bundleName]
-                    ? '修改这条备注（会覆盖插件原始简介）'
-                    : '给这个插件写一条备注，覆盖原始简介',
-                  tone: 'note',
-                  onClick: () => setNoting({ name: bundleName, text: (layout.notes ?? {})[bundleName] ?? '' }),
-                }),
-                iconButton('out', '↩', '移出分组', {
-                  title: '把这个插件移出当前分组（不会禁用它）',
-                  tone: 'remove',
-                  danger: true,
-                  onClick: () => removeFrom(group.id, bundleName),
-                }),
-              ]),
-          ]),
-          switchFor(bundleName, enabled, locked || missing || busy[bundleName], busy[bundleName], guard),
-        ]);
-
-        // The row and its optional swatch strip share one wrapper, so the strip
-        // can sit on its own line under the row without breaking the row's flex
-        // layout or its drag handlers.
-        return h('div', { key: `${group.id}:${bundleName}`, className: 'pgv-item' }, [
-          row,
-          isMarking
-            ? h('div', { key: 'tagslot', className: 'pgv-tagslot' }, renderTagEditor(bundleName, tags))
-            : null,
-        ]);
-      }
-
-      /**
-       * The tag editor: a text field, a colour picker, and the plugin's current
-       * tags with a remove control each. The text is whatever the user types —
-       * the colours only group tags that mean the same kind of thing.
-       */
       function renderTagEditor(bundleName, tags) {
         const draft = tagDraft?.name === bundleName ? tagDraft : { text: '', color: 'blue' };
         const setDraft = (patch) => setTagDraft({ name: bundleName, ...draft, ...patch });
@@ -2153,8 +2102,6 @@ window.__ModuleLoader__.load({
           if (!text) return;
           addTag(bundleName, text, draft.color);
           setTagDraft(null);
-          // Adding a tag finishes the job, so the editor closes itself instead of
-          // waiting for a second click.
           setMarking(null);
         };
         return h('div', { key: 'tageditor', className: 'pgv-tageditor' }, [
@@ -2164,9 +2111,8 @@ window.__ModuleLoader__.load({
               : tags.map((tag) => h('span', {
                 key: tag.text,
                 className: 'pgv-tag',
-                style: { '--tag-color': tagColorOf(tag.color) },
+                style: { '--tag-color': tagColorOf(tag.color), '--tag-bg': tagBgOf(tag.color) },
               }, [
-                h('span', { key: 'dot', className: 'pgv-tag-dot' }),
                 h('span', { key: 'text' }, tag.text),
                 h('button', {
                   key: 'x',
@@ -2204,7 +2150,7 @@ window.__ModuleLoader__.load({
             h('button', {
               key: 'add',
               type: 'button',
-              className: 'pgv-tag-add',
+              className: 'pgv-btn pgv-btn-primary pgv-btn-sm',
               disabled: !draft.text.trim(),
               onClick: commit,
             }, '添加标签'),
@@ -2212,46 +2158,180 @@ window.__ModuleLoader__.load({
         ]);
       }
 
+      function renderMember(group, bundleName) {
+        const bundle = bundleByName.get(bundleName);
+        const enabled = Boolean(bundle?.enabled);
+        const missing = !bundle;
+        const locked = Boolean(group.locked);
+        const guard = lockReasonOf(bundle);
+        const tags = tagsOf(bundleName);
+        const isMarking = marking === bundleName;
+
+        const row = h('div', {
+          key: 'row',
+          className: 'pgv-row'
+            + (drag?.kind === 'member' && drag.name === bundleName ? ' is-dragging' : '')
+            + (drag?.kind === 'member' && drag.name !== bundleName && drag.groupId === group.id
+              && drag.overName === bundleName ? ' is-drop-target' : '')
+            + (locked ? ' is-locked' : ''),
+          draggable: !missing && !locked,
+          onDragStart: (event) => {
+            if (locked) { event.preventDefault(); return; }
+            if (event.dataTransfer) {
+              event.dataTransfer.effectAllowed = 'move';
+              event.dataTransfer.setData('text/plain', bundleName);
+            }
+            setDrag({ kind: 'member', name: bundleName, groupId: group.id });
+          },
+          onDragEnd: () => setDrag(null),
+          onDragOver: (event) => {
+            if (locked) return;
+            // Only a member being reordered belongs to this row. Anything else
+            // (a group, an ungrouped plugin) has to reach the card below, or
+            // dropping onto a plugin would do nothing at all.
+            if (drag?.kind !== 'member') return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+            // Highlight the row the drop would land on, so reordering inside a
+            // group reads as a move instead of a guess.
+            if (drag.name !== bundleName) {
+              setDrag((prev) => (prev && prev.overName === bundleName ? prev : { ...prev, overName: bundleName }));
+            }
+          },
+          onDragLeave: () => {
+            setDrag((prev) => (prev && prev.overName === bundleName
+              ? { ...prev, overName: null }
+              : prev));
+          },
+          onDrop: (event) => {
+            if (locked) return;
+            if (drag?.kind !== 'member') return;
+            event.preventDefault();
+            event.stopPropagation();
+            dropMemberOn(group.id, bundleName);
+            setDrag(null);
+          },
+        }, [
+          h('div', { key: 'info', className: 'pgv-info' }, [
+            h('div', { key: 'top', className: 'pgv-titlerow' }, [
+              !locked
+                ? h('span', { key: 'grip', className: 'pgv-grip', title: '按住拖动可排序' }, '⠿')
+                : null,
+              h('span', {
+                key: 'dot',
+                className: 'pgv-dot' + (busy[bundleName] ? ' is-busy' : enabled ? ' is-on' : ' is-off'),
+                title: enabled ? '已启用' : '已禁用',
+              }),
+              h('span', { key: 't', className: 'pgv-title', title: bundleName },
+                missing ? `${bundleName}（未安装）` : labelOf(bundle, bundleName)),
+              ...badgesOf(bundle).map((badge) => h('span', {
+                key: badge.key,
+                className: `pgv-badge is-${badge.kind}` + (badge.quiet ? ' is-quiet' : ''),
+                title: badge.text,
+              }, badge.label)),
+              renderUpdateControl(bundle, bundleName),
+              tags.length > 0
+                ? h('span', { key: 'tags', className: 'pgv-tags' }, tags.map((tag) => h('span', {
+                  key: tag.text,
+                  className: 'pgv-tag' + (locked ? ' is-locked' : ''),
+                  style: { '--tag-color': tagColorOf(tag.color), '--tag-bg': tagBgOf(tag.color) },
+                  title: locked ? `标签「${tag.text}」（已锁定，不能删除）` : `点击删除标签「${tag.text}」`,
+                  onClick: (event) => {
+                    event.stopPropagation();
+                    if (locked) return;
+                    removeTag(bundleName, tag.text);
+                  },
+                }, tag.text)))
+                : null,
+            ]),
+            noting?.name === bundleName
+              ? h('div', { key: 'noteedit', className: 'pgv-noteedit' }, [
+                h('input', {
+                  key: 'input',
+                  className: 'pgv-note-input',
+                  value: noting.text,
+                  autoFocus: true,
+                  placeholder: '写一条中文备注，留空则恢复原始简介',
+                  onChange: (event) => setNoting({ name: bundleName, text: event.target.value }),
+                  onBlur: () => { setNote(bundleName, noting.text); setNoting(null); },
+                  onKeyDown: (event) => {
+                    if (event.key === 'Enter') { setNote(bundleName, noting.text); setNoting(null); }
+                    if (event.key === 'Escape') setNoting(null);
+                  },
+                }),
+              ])
+              : h('p', {
+                key: 'desc',
+                className: 'pgv-desc' + ((layout.notes ?? {})[bundleName] ? ' is-note' : ''),
+              }, describeRow(bundle, bundleName)),
+          ]),
+          h('div', { key: 'right', className: 'pgv-row-right' }, [
+            h('div', { key: 'actions', className: 'pgv-actions' }, [
+              ...(locked
+                ? []
+                : [
+                  iconButton('mark', ICONS.tag(14), tags.length ? '改标签' : '标签', {
+                    textOnly: true,
+                    title: tags.length
+                      ? `当前标签：${tags.map((tag) => tag.text).join('、')}（点击修改）`
+                      : '给这个插件加一个带颜色的文字标签',
+                    onClick: () => {
+                      setMarking(marking === bundleName ? null : bundleName);
+                      setTagDraft({ name: bundleName, text: '', color: 'blue' });
+                    },
+                  }),
+                  iconButton('note', ICONS.note(14), (layout.notes ?? {})[bundleName] ? '改备注' : '备注', {
+                    textOnly: true,
+                    title: (layout.notes ?? {})[bundleName]
+                      ? '修改这条备注（会覆盖插件原始简介）'
+                      : '给这个插件写一条备注，覆盖原始简介',
+                    onClick: () => setNoting({ name: bundleName, text: (layout.notes ?? {})[bundleName] ?? '' }),
+                  }),
+                  iconButton('out', ICONS.remove(14), '移出', {
+                    textOnly: true,
+                    danger: true,
+                    title: '把这个插件移出当前分组（不会禁用它）',
+                    onClick: () => removeFrom(group.id, bundleName),
+                  }),
+                ]),
+              openPackage && !missing
+                ? iconButton('open', ICONS.northEast(13), '详情', {
+                  glyphRight: true,
+                  title: '跳到官方「已安装」页并打开这个插件的详情页',
+                  onClick: () => openPackage(bundleName),
+                })
+                : null,
+            ]),
+            switchFor(bundleName, enabled, locked || missing || busy[bundleName], busy[bundleName], guard),
+          ]),
+        ]);
+
+        return h('div', { key: `${group.id}:${bundleName}`, className: 'pgv-item' }, [
+          row,
+          isMarking
+            ? h('div', { key: 'tagslot', className: 'pgv-tagslot' }, renderTagEditor(bundleName, tags))
+            : null,
+        ]);
+      }
+
       function renderGroup(group) {
-        /*
-         * While searching, the row list is the filtered set and the group is
-         * forced open — a collapsed group would hide exactly the match the user
-         * is looking for, which is the one thing a search must never do. The
-         * user's own open/closed state is untouched: clearing the box restores
-         * it, because `isOpen` was never written to.
-         */
         const isCollapsed = searching ? false : !isOpen(group.id);
         const members = searching
           ? visibleMembersOf(group)
           : (group.members ?? []).filter((name) => groupedNames.has(name));
-        /*
-         * Counts stay on the FULL membership, not the filtered one. A search is
-         * a lens, not an edit: if it said "1 个插件" while filtering a six-member
-         * group down to one row, the group would look like it had lost plugins.
-         * The row list shows matches; the header still describes the group.
-         */
         const allMembers = (group.members ?? []).filter((name) => groupedNames.has(name));
         const onCount = allMembers.filter((name) => bundleByName.get(name)?.enabled).length;
         const isEditing = editing?.id === group.id;
         const locked = Boolean(group.locked);
-        /*
-         * What one 「全部启用」 click would still switch on: the members whose
-         * rows show a live, unguarded, not-yet-enabled toggle — the same plan
-         * `batchSetInGroup(group, true)` rebuilds. Zero means the click would be a no-op,
-         * so the button disables itself instead of clicking into nothing.
-         */
+
         const enablePending = members.filter((name) => {
           const bundle = bundleByName.get(name);
           if (!bundle || bundle.enabled === undefined) return false;
           if (lockReasonOf(bundle)) return false;
           return bundle.enabled !== true;
         }).length;
-        /*
-         * The mirror of enablePending for the 「全部停用」 button: the members
-         * whose rows show a live, unguarded, still-enabled toggle. Zero means
-         * a bulk disable would be a no-op, so that button disables itself and
-         * the two bulk buttons are never both alive at once.
-         */
+
         const disablePending = members.filter((name) => {
           const bundle = bundleByName.get(name);
           if (!bundle || bundle.enabled === undefined) return false;
@@ -2259,12 +2339,48 @@ window.__ModuleLoader__.load({
           return bundle.enabled === true;
         }).length;
 
-        return h('section', {
+        const health = healthOf(onCount, allMembers.length);
+        const tally = componentTallyOf(allMembers);
+        const groupOff = allMembers.length > 0 && onCount === 0;
+        const dotKind = tally.total > 0
+          ? (groupOff ? 'idle' : healthOf(tally.on, tally.total))
+          : health;
+        const dotTitle = tally.total > 0
+          ? (groupOff
+            ? `组内插件都已禁用，${tally.total} 个组件都没运行`
+            : tally.offenders.length === 0
+              ? `组内 ${tally.total} 个组件全部运行中`
+              : `组内 ${tally.total} 个组件，跑了 ${tally.on} 个。有零件没跑的插件：${tally.offenders.join('、')}`)
+          : (health === 'all' ? '状态正常' : health === 'partial' ? '部分插件未启用' : '未启用');
+
+        const isGroupBusy = groupApplying?.id === group.id;
+
+        // 组里有几个能升：折叠着也看得见，不用展开逐行找胶囊。
+        const updatableInGroup = allMembers.filter((name) => {
+          const info = updateInfoOf(bundleByName.get(name));
+          return Boolean(info) && !info.ignored;
+        }).length;
+
+        return h('article', {
           key: group.id,
-          className: 'pgv-group' + (locked ? ' is-locked' : ''),
+          className: 'pgv-card'
+            + (locked ? ' is-locked' : '')
+            + (!isCollapsed ? ' is-open' : '')
+            + (drag?.kind === 'group' && drag.id === group.id ? ' is-dragging' : '')
+            + (drag && drag.kind !== 'group' && drag.overGroup === group.id ? ' is-drop-target' : ''),
           onDragOver: (event) => {
             if (locked) return;
+            if (drag?.kind !== 'group' && drag?.kind !== 'member' && drag?.kind !== 'ungrouped') return;
             event.preventDefault();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+            if (drag?.kind !== 'group' && drag.overGroup !== group.id) {
+              setDrag((prev) => (prev ? { ...prev, overGroup: group.id } : prev));
+            }
+          },
+          onDragLeave: () => {
+            setDrag((prev) => (prev && prev.overGroup === group.id
+              ? { ...prev, overGroup: null }
+              : prev));
           },
           onDrop: (event) => {
             if (locked) return;
@@ -2276,185 +2392,174 @@ window.__ModuleLoader__.load({
           h('header', {
             key: 'head',
             className: 'pgv-head',
-            draggable: !isEditing && !locked,
-            onDragStart: (event) => {
-              if (isEditing || locked) { event.preventDefault(); return; }
-              setDrag({ kind: 'group', id: group.id });
+            onClick: () => {
+              if (isEditing) return;
+              toggleOpen(group.id);
             },
-            onDragEnd: () => setDrag(null),
           }, [
-            h('span', { key: 'accent', className: 'pgv-accent', style: { background: group.accent || ACCENTS[0] } }),
             h('span', {
               key: 'grip',
-              className: 'pgv-grip' + (locked ? ' is-disabled' : ''),
+              className: 'pgv-grip pgv-group-grip' + (locked ? ' is-disabled' : ''),
               title: locked ? '这个分组已锁定，不能拖动' : '按住拖动可调整分组顺序',
-            }, locked ? '🔒' : '⠿'),
-            h('button', {
-              key: 'chev',
-              type: 'button',
-              className: 'pgv-chev',
-              title: isCollapsed ? '展开这组' : '收起这组',
-              'aria-expanded': !isCollapsed,
-              onClick: () => toggleOpen(group.id),
-            }, [
-              h('span', { key: 'g', className: 'pgv-chev-glyph' }, isCollapsed ? '▸' : '▾'),
-              h('span', { key: 'l', className: 'pgv-chev-label' }, isCollapsed ? '展开' : '收起'),
-            ]),
-            isEditing
-              ? h('input', {
-                key: 'input',
-                className: 'pgv-input',
-                value: editing.value,
-                autoFocus: true,
-                onChange: (event) => setEditing({ id: group.id, value: event.target.value }),
-                onBlur: () => { renameGroup(group.id, editing.value); setEditing(null); },
-                onKeyDown: (event) => {
-                  if (event.key === 'Enter') { renameGroup(group.id, editing.value); setEditing(null); }
-                  if (event.key === 'Escape') setEditing(null);
-                },
-              })
-              : h('button', {
-                key: 'name', type: 'button', className: 'pgv-grouptitle',
-                title: locked ? group.name : '点击改名',
-                disabled: locked,
-                onClick: () => { if (!locked) setEditing({ id: group.id, value: group.name }); },
-              }, group.name),
-            locked ? h('span', { key: 'lockbadge', className: 'pgv-lockbadge', title: '已锁定' }, '已锁定') : null,
-            /*
-             * The ratio keeps its numbers — they say how big the group is — but the
-             * colour carries the health, so all-on (green), mixed (amber) and
-             * all-off (red) separate at a glance without reading the digits.
-             * The title spells the same thing out for anyone who cannot use the hue.
-             */
-            (() => {
-              const health = healthOf(onCount, members.length);
-              const texts = {
-                all: `组内 ${members.length} 个插件全部启用`,
-                partial: `组内 ${members.length} 个插件，其中 ${onCount} 个启用、${members.length - onCount} 个禁用`,
-                none: `组内 ${members.length} 个插件全部禁用`,
-                empty: '这个组还是空的',
-              };
-              return h('span', {
-                key: 'count',
-                className: `pgv-count is-${health}`,
-                title: texts[health],
-              }, `${onCount}/${members.length}`);
-            })(),
-            /*
-             * A second dot for the deeper layer: the numbers above count whole
-             * plugins, this counts the components inside them. It is a dot rather
-             * than another ratio because it answers a yes/no question — "is this
-             * group's machinery complete?" — and the tooltip names the culprits.
-             *
-             * Hidden when there is nothing measurable in the group, and dimmed
-             * rather than green when the group itself is switched off, because
-             * zero running components is the expected result there.
-             */
-            (() => {
-              const tally = componentTallyOf(members);
-              if (tally.total === 0) return null;
-              const health = healthOf(tally.on, tally.total);
-              const groupOff = members.length > 0 && onCount === 0;
-              const kind = groupOff ? 'idle' : health;
-              const text = groupOff
-                ? `组内插件都已禁用，${tally.total} 个组件都没运行`
-                : tally.offenders.length === 0
-                  ? `组内 ${tally.total} 个组件全部运行中`
-                  : `组内 ${tally.total} 个组件，跑了 ${tally.on} 个。有零件没跑的插件：${tally.offenders.join('、')}`;
-              return h('span', {
-                key: 'parts',
-                className: `pgv-partdot is-${kind}`,
-                role: 'img',
-                'aria-label': text,
-                title: text,
-              });
-            })(),
-            h('span', { key: 'grow', className: 'pgv-grow' }),
-            /*
-             * One-click enable for the whole group. The bulk toggle this header
-             * otherwise lacks: without it, turning a group on means clicking
-             * every row's switch by hand. It obeys the same boundaries as those
-             * rows — a locked group disables it like add/delete, members that
-             * cannot be switched are skipped, and an empty or already-on group
-             * disables it instead of clicking into a no-op.
-             */
-            iconButton('enableAll', '⚡', groupApplying?.id === group.id && groupApplying.enabled
-              ? `启用中 ${groupApplying.done}/${groupApplying.total}`
-              : '全部启用', {
-              title: locked
-                ? '已锁定的分组不能启停插件，请先解锁'
-                : groupApplying
-                  ? (groupApplying.id === group.id
-                    ? `正在${groupApplying.enabled ? '启用' : '停用'}这组里的插件：${groupApplying.done}/${groupApplying.total}`
-                    : `正在${groupApplying.enabled ? '启用' : '停用'}另一组的插件，等它跑完`)
-                  : enablePending === 0
-                    ? '这组里的插件都已启用（或没有可启用的插件）'
-                    : `把这组里还没启用的 ${enablePending} 个插件全部启用`,
-              disabled: locked || Boolean(groupApplying) || Boolean(applying) || enablePending === 0,
-              onClick: () => batchSetInGroup(group, true),
-            }),
-            /*
-             * The mirror bulk toggle: disable the whole group in one click.
-             * Same boundaries, same sequential calls, opposite direction. A
-             * group with nothing left enabled disables this instead of
-             * clicking into a no-op.
-             */
-            iconButton('disableAll', '⛔', groupApplying?.id === group.id && !groupApplying.enabled
-              ? `停用中 ${groupApplying.done}/${groupApplying.total}`
-              : '全部停用', {
-              title: locked
-                ? '已锁定的分组不能启停插件，请先解锁'
-                : groupApplying
-                  ? (groupApplying.id === group.id
-                    ? `正在${groupApplying.enabled ? '启用' : '停用'}这组里的插件：${groupApplying.done}/${groupApplying.total}`
-                    : `正在${groupApplying.enabled ? '启用' : '停用'}另一组的插件，等它跑完`)
-                  : disablePending === 0
-                    ? '这组里的插件都已停用（或没有可停用的插件）'
-                    : `把这组里还在启用的 ${disablePending} 个插件全部停用`,
-              disabled: locked || Boolean(groupApplying) || Boolean(applying) || disablePending === 0,
-              onClick: () => batchSetInGroup(group, false),
-            }),
-            iconButton('add', '＋', '添加插件', {
-              title: locked ? '已锁定的分组不能添加插件' : '从这个组里挑选要加入的插件',
-              disabled: locked,
-              tone: 'add',
-              onClick: () => setPicker(picker === group.id ? null : group.id),
-            }),
-            iconButton('lock', locked ? '🔒' : '🔓', locked ? '解锁' : '锁定', {
-              title: locked
-                ? '解锁这个分组：恢复拖动、排序与启停'
-                : '锁定这个分组：组和组内插件都固定，不能删除、改名、拖动或启停',
-              iconOnly: true,
-              active: locked,
-              onClick: () => toggleLock(group.id),
-            }),
-            /*
-             * Deleting is a structural change, so a locked group refuses it just
-             * like rename, drag, add and toggle. The button stays visible but is
-             * disabled, so the rule is visible instead of the control vanishing.
-             */
-            iconButton('del', '🗑', '删除', {
-              title: locked ? '已锁定的分组不能删除，请先解锁' : '删除这个分组（组内插件不会被卸载）',
-              danger: true,
-              disabled: locked,
-              onClick: () => {
-                if (locked) return;
-                if (window.confirm(`删除分组「${group.name}」？\n组内插件不会被卸载，只会回到「未分组」。`)) {
-                  removeGroup(group.id);
+              draggable: !isEditing && !locked,
+              onClick: (event) => event.stopPropagation(),
+              onDragStart: (event) => {
+                if (isEditing || locked) { event.preventDefault(); return; }
+                if (event.dataTransfer) {
+                  event.dataTransfer.effectAllowed = 'move';
+                  event.dataTransfer.setData('text/plain', group.id);
                 }
+                setDrag({ kind: 'group', id: group.id });
               },
-            }),
+              onDragEnd: () => setDrag(null),
+            }, '⠿'),
+            h('div', {
+              key: 'left',
+              className: 'pgv-head-left',
+            }, [
+              h('span', {
+                key: 'chev',
+                className: 'pgv-chev-icon' + (!isCollapsed ? ' is-open' : ''),
+              }, ICONS.chevronRight(16)),
+              isEditing
+                ? h('input', {
+                  key: 'input',
+                  className: 'pgv-input',
+                  value: editing.value,
+                  autoFocus: true,
+                  onClick: (event) => event.stopPropagation(),
+                  onChange: (event) => setEditing({ id: group.id, value: event.target.value }),
+                  onBlur: () => { renameGroup(group.id, editing.value); setEditing(null); },
+                  onKeyDown: (event) => {
+                    if (event.key === 'Enter') { renameGroup(group.id, editing.value); setEditing(null); }
+                    if (event.key === 'Escape') setEditing(null);
+                  },
+                })
+                : h('h2', {
+                  key: 'name',
+                  className: 'pgv-grouptitle',
+                  title: locked ? group.name : '双击改名',
+                  // 单击跟着头部一起开合（双击那两下互相抵消），只把双击留给改名。
+                  onDoubleClick: (event) => {
+                    if (locked) return;
+                    event.stopPropagation();
+                    setEditing({ id: group.id, value: group.name });
+                  },
+                }, group.name),
+              h('span', {
+                key: 'dot',
+                className: `pgv-partdot is-${dotKind}`,
+                title: dotTitle,
+              }),
+              h('span', {
+                key: 'count',
+                className: 'pgv-count',
+                title: `已启用 ${onCount} / 共 ${allMembers.length}`,
+              }, `${onCount}/${allMembers.length}`),
+              updatableInGroup > 0
+                ? h('span', {
+                  key: 'upd',
+                  className: 'pgv-group-update',
+                  title: `这组里有 ${updatableInGroup} 个插件能升到新版本${isCollapsed ? '，展开后点「更新」' : ''}`,
+                  onClick: (event) => event.stopPropagation(),
+                }, [
+                  h('span', { key: 'd' }),
+                  `可更新 ${updatableInGroup}`,
+                ])
+                : null,
+              isGroupBusy
+                ? h('span', { key: 'busy', className: 'pgv-badge is-partial-count' },
+                  `${groupApplying.enabled ? '启用中' : '停用中'} ${groupApplying.done}/${groupApplying.total}`)
+                : null,
+            ]),
+            h('div', {
+              key: 'right',
+              className: 'pgv-head-right',
+              // 头部整体已经能点开合，右边这些按钮只管自己的事。
+              onClick: (event) => event.stopPropagation(),
+              onDoubleClick: (event) => event.stopPropagation(),
+            }, [
+              !locked
+                ? h('button', {
+                  key: 'add',
+                  type: 'button',
+                  className: 'pgv-head-add',
+                  title: '从这个组里挑选要加入的插件',
+                  onClick: () => setPicker(picker === group.id ? null : group.id),
+                }, [
+                  ICONS.add(14),
+                  h('span', { key: 'l' }, '添加插件'),
+                ])
+                : null,
+              h('button', {
+                key: 'lock',
+                type: 'button',
+                className: 'pgv-icon-btn' + (locked ? ' is-locked-btn' : ''),
+                title: locked
+                  ? '已锁定（点击解锁以编辑或批量操作）'
+                  : '未锁定（点击锁定分组）',
+                'aria-label': locked ? '已锁定分组，点击解锁' : '未锁定，点击锁定',
+                onClick: () => toggleLock(group.id),
+              }, locked ? ICONS.lock(15) : ICONS.lockOpen(15)),
+              h('div', { key: 'more', className: 'pgv-gmenu-wrap' }, [
+                h('button', {
+                  key: 'morebtn',
+                  type: 'button',
+                  className: 'pgv-icon-btn' + (groupMenu === group.id ? ' is-active' : ''),
+                  title: '更多操作（全部启用 / 全部停用 / 改名 / 删除）',
+                  'aria-label': '更多操作',
+                  onClick: () => setGroupMenu(groupMenu === group.id ? null : group.id),
+                }, ICONS.more(16)),
+                groupMenu === group.id
+                  ? h('div', { key: 'menu', className: 'pgv-menu pgv-menu-right' }, [
+                    h('button', {
+                      key: 'en',
+                      type: 'button',
+                      className: 'pgv-menu-item',
+                      disabled: locked || Boolean(groupApplying) || Boolean(applying) || enablePending === 0,
+                      onClick: () => { setGroupMenu(null); batchSetInGroup(group, true); },
+                    }, [
+                      h('span', { key: 'n', className: 'pgv-menu-label' }, '全部启用'),
+                      h('span', { key: 's', className: 'pgv-menu-sub' }, enablePending > 0 ? `${enablePending} 个` : '已全开'),
+                    ]),
+                    h('button', {
+                      key: 'dis',
+                      type: 'button',
+                      className: 'pgv-menu-item',
+                      disabled: locked || Boolean(groupApplying) || Boolean(applying) || disablePending === 0,
+                      onClick: () => { setGroupMenu(null); batchSetInGroup(group, false); },
+                    }, [
+                      h('span', { key: 'n', className: 'pgv-menu-label' }, '全部停用'),
+                      h('span', { key: 's', className: 'pgv-menu-sub' }, disablePending > 0 ? `${disablePending} 个` : '已全关'),
+                    ]),
+                    h('button', {
+                      key: 'rn',
+                      type: 'button',
+                      className: 'pgv-menu-item',
+                      disabled: locked,
+                      onClick: () => { setGroupMenu(null); setEditing({ id: group.id, value: group.name }); },
+                    }, h('span', { className: 'pgv-menu-label' }, '重命名分组')),
+                    h('button', {
+                      key: 'del',
+                      type: 'button',
+                      className: 'pgv-menu-item is-danger',
+                      disabled: locked,
+                      onClick: () => {
+                        setGroupMenu(null);
+                        if (locked) return;
+                        if (window.confirm(`删除分组「${group.name}」？\n组内插件不会被卸载，只会回到「未分组」。`)) {
+                          removeGroup(group.id);
+                        }
+                      },
+                    }, h('span', { className: 'pgv-menu-label' }, '删除分组')),
+                  ])
+                  : null,
+              ]),
+            ]),
           ]),
 
           picker === group.id
             ? h('div', { key: 'picker', className: 'pgv-picker' }, (() => {
-              /*
-               * Two exclusions, for two different reasons:
-               *   - already a member here: adding it again is a no-op;
-               *   - a member of ANOTHER locked group: offering it would silently
-               *     fail now that a move honours the source group's lock, and an
-               *     option that cannot work should not be shown at all.
-               */
               const candidates = assignable.filter((bundle) => (
                 !(group.members ?? []).includes(bundle.name) && !lockedGroupMembers.has(bundle.name)
               ));
@@ -2470,45 +2575,108 @@ window.__ModuleLoader__.load({
 
           isCollapsed
             ? null
-            : h('div', { key: 'body', className: 'pgv-body' }, [
-              // The group's colour runs down the body as a spine, so a row is
-              // visibly inside this group rather than merely below its header.
-              h('span', {
-                key: 'spine',
-                className: 'pgv-spine',
-                style: { background: group.accent || ACCENTS[0] },
-              }),
-              h('div', { key: 'rows', className: 'pgv-rows' }, (
-                members.length === 0
-                  ? [h('p', { key: 'empty', className: 'pgv-empty' },
-                    '这个分组还是空的 —— 点「+」添加，或把下面的插件拖进来。')]
-                  : members.map((name, memberIndex) => renderMember(group, name, memberIndex, members.length))
-              )),
-            ]),
+            : h('div', { key: 'body', className: 'pgv-body' }, (
+              members.length === 0
+                ? [h('p', { key: 'empty', className: 'pgv-empty' },
+                  '这个分组还是空的 —— 点「添加插件」，或把下面的插件拖进来。')]
+                : members.map((name) => renderMember(group, name))
+            )),
         ]);
       }
 
       // ------------------------------------------------------------------ shell
 
-      const header = h('div', { key: 'bar', className: 'pgv-bar' }, [
+      const hasGroups = groups.length > 0;
+      const openCount = groups.filter((group) => isOpen(group.id)).length;
+      const allOpen = hasGroups && openCount === groups.length;
+      const noneOpen = openCount === 0;
+
+      const toolbar = h('div', { key: 'bar', className: 'pgv-bar' }, [
         h('button', {
           key: 'add', type: 'button', className: 'pgv-btn pgv-btn-primary', onClick: addGroup,
-        }, '＋ 新建分组'),
+        }, [
+          ICONS.add(15),
+          h('span', { key: 'l' }, '新建分组'),
+        ]),
         h('button', {
-          key: 'reload', type: 'button', className: 'pgv-btn',
+          key: 'reload', type: 'button', className: 'pgv-btn pgv-btn-ghost',
+          title: '重新读一遍插件清单和开关状态（不查新版本）',
           onClick: () => { readInventory(); },
-        }, '↻ 刷新'),
-        /*
-         * Search box. Placed right after the structural controls (new group,
-         * reload) and before the bulk ones, because its place in the reading
-         * order is "where am I" rather than "do something to everything".
-         *
-         * It is a controlled input rewritten on every keystroke. That is safe
-         * here: the list it filters re-renders but the input itself keeps its
-         * identity (same key, same position), so the caret stays put.
-         */
-        h('span', { key: 'searchwrap', className: 'pgv-search' }, [
-          h('span', { key: 'icon', className: 'pgv-search-icon' }, '⌕'),
+        }, [
+          ICONS.refresh(15),
+          h('span', { key: 'l' }, '刷新'),
+        ]),
+        (() => {
+          const probing = updatePhase === 'probing';
+          const batchRunning = Boolean(batch?.running);
+          // Checking and updating are the same seat on the toolbar: idle it asks for
+          // versions, and once versions are known the same click updates all of them.
+          if (updatableCount > 0 && !probing) {
+            return h('button', {
+              key: 'check',
+              type: 'button',
+              className: 'pgv-btn pgv-btn-primary',
+              title: `一次把 ${updatableCount} 个插件都升到最新版`,
+              disabled: batchRunning,
+              onClick: () => { updateAll(); },
+            }, [
+              ICONS.update(15),
+              h('span', { key: 'l' }, batchRunning
+                ? `更新中 ${batch?.done ?? 0}/${batch?.total ?? updatableCount}`
+                : `全部更新（${updatableCount} 个更新）`),
+            ]);
+          }
+          return h('button', {
+            key: 'check',
+            type: 'button',
+            className: 'pgv-btn pgv-btn-ghost',
+            title: '向官方仓库逐个查询已安装插件有没有新版本',
+            disabled: probing || phase !== 'ready',
+            onClick: () => { probeUpdates(false); },
+          }, [
+            ICONS.update(15),
+            h('span', { key: 'l' }, probing
+              ? (updateProgress.total > 0
+                ? `检查中 ${updateProgress.done}/${updateProgress.total}`
+                : '检查中…')
+              : updatePhase === 'done' ? '再查一次' : '检查更新'),
+          ]);
+        })(),
+        h('button', {
+          key: 'ignore',
+          type: 'button',
+          className: 'pgv-btn pgv-btn-ghost',
+          title: updatableCount > 0
+            ? '把这次查到的更新先跳过，直到下一个版本才会提醒'
+            : '查过之后如果有更新，这里会出现',
+          disabled: updatableCount === 0,
+          onClick: () => {
+            const pending = pendingUpdates(listed);
+            if (pending.length === 0) return;
+            applyLayout((prev) => {
+              const next = { ...(prev.ignores ?? {}) };
+              for (const entry of pending) next[entry.bundle.name] = entry.info.latest;
+              return { ...prev, ignores: next };
+            });
+            setNotice({
+              kind: 'ok',
+              text: `已忽略 ${pending.length} 个更新，等它们出下一个版本再提醒。`,
+            });
+          },
+        }, [
+          h('span', { key: 'l' }, '忽略本次更新'),
+        ]),
+        h('button', {
+          key: 'toggleAll', type: 'button', className: 'pgv-btn pgv-btn-ghost',
+          title: allOpen ? '把所有分组都收起，只看组名' : '把所有分组都展开，显示组内插件',
+          disabled: !hasGroups || (allOpen && noneOpen),
+          onClick: () => toggleAll(allOpen),
+        }, [
+          allOpen ? ICONS.fold(15) : ICONS.unfold(15),
+          h('span', { key: 'l' }, allOpen ? '全部收起' : '全部展开'),
+        ]),
+        h('label', { key: 'searchwrap', className: 'pgv-search' }, [
+          h('span', { key: 'icon', className: 'pgv-search-icon' }, ICONS.search(15)),
           h('input', {
             key: 'input',
             type: 'search',
@@ -2519,7 +2687,6 @@ window.__ModuleLoader__.load({
             title: '输入后只看匹配项；分组名匹配时整组显示',
             onChange: (event) => setQuery(event.target.value),
             onKeyDown: (event) => {
-              /* Esc clears the box; that is the one shortcut a search field owes. */
               if (event.key === 'Escape') {
                 event.stopPropagation();
                 setQuery('');
@@ -2536,171 +2703,158 @@ window.__ModuleLoader__.load({
             }, '×')
             : null,
         ]),
-        h('span', { key: 'sep', className: 'pgv-sep' }),
-        /*
-         * One button instead of two. Both directions in one control keeps the
-         * toolbar compact and makes the current state readable from the label:
-         * it says what the next click does, not which extreme it is at.
-         *
-         * The old pair also had a dead state: both buttons went disabled at the
-         * same moment (no groups, or every group already at the button's end),
-         * so the toolbar showed two greyed-out controls that could not act.
-         */
-        (() => {
-          const hasGroups = groups.length > 0;
-          const openCount = groups.filter((group) => isOpen(group.id)).length;
-          const allOpen = hasGroups && openCount === groups.length;
-          const noneOpen = openCount === 0;
-          return h('button', {
-            key: 'toggleAll', type: 'button', className: 'pgv-btn',
-            title: allOpen
-              ? '把所有分组都收起，只看组名'
-              : '把所有分组都展开，显示组内插件',
-            disabled: !hasGroups || (allOpen && noneOpen),
-            onClick: () => toggleAll(allOpen),
-          }, [
-            h('span', { key: 'g', className: 'pgv-btn-glyph' }, allOpen ? '▸' : '▾'),
-            h('span', { key: 'l' }, allOpen ? '全部收起' : '全部展开'),
-          ]);
-        })(),
-        h('span', { key: 'sep2', className: 'pgv-sep' }),
-        /*
-         * The two preset controls. Deliberately a pair of menus rather than two
-         * fixed slots side by side: the toolbar already carries six controls, and
-         * four more columns would push the page stats off the row. Each menu is
-         * two items long, so the extra click costs less than the width does.
-         */
-        h('div', { key: 'presetSave', className: 'pgv-menu-wrap' }, [
-          h('button', {
-            key: 'btn', type: 'button',
-            className: 'pgv-btn' + (presetMenu === 'save' ? ' is-open' : ''),
-            title: '把现在的开关状态和分组存成一个快照，之后可以一键恢复',
-            disabled: Boolean(applying),
-            onClick: () => { setPresetEdit(null); setPresetMenu(presetMenu === 'save' ? null : 'save'); },
-          }, [
-            h('span', { key: 'g', className: 'pgv-btn-glyph' }, '💾'),
-            h('span', { key: 'l' }, '存为预设'),
+        h('div', { key: 'presets', className: 'pgv-presets-group' }, [
+          h('div', { key: 'presetSave', className: 'pgv-menu-wrap' }, [
+            h('button', {
+              key: 'btn', type: 'button',
+              className: 'pgv-btn pgv-btn-secondary' + (presetMenu === 'save' ? ' is-open' : ''),
+              title: '把现在的开关状态和分组存成一个快照，之后可以一键恢复',
+              disabled: Boolean(applying),
+              onClick: () => { setPresetEdit(null); setPresetMenu(presetMenu === 'save' ? null : 'save'); },
+            }, [
+              h('span', { key: 'g', className: 'pgv-btn-icon-muted' }, ICONS.save(15)),
+              h('span', { key: 'l' }, '存为预设'),
+            ]),
+            presetMenu === 'save'
+              ? h('div', { key: 'menu', className: 'pgv-menu pgv-menu-right' }, [
+                ...Object.keys(layout.presets ?? {}).map((slot) => {
+                  const preset = (layout.presets ?? {})[slot];
+                  const savedOn = Object.values(preset?.states ?? {}).filter(Boolean).length;
+                  return h('button', {
+                    key: slot, type: 'button', className: 'pgv-menu-item',
+                    title: `覆盖保存：现在是 ${(layout.groups ?? []).length} 个分组，`
+                      + `这份预设里存的是 ${savedOn} 开、${(preset.groups ?? []).length} 个分组`,
+                    onClick: () => { savePreset(slot); setPresetMenu(null); },
+                  }, [
+                    h('span', { key: 'n', className: 'pgv-menu-label' }, presetLabel(preset, slot)),
+                    h('span', { key: 's', className: 'pgv-menu-sub' },
+                      `${savedOn} 开 · ${(preset.groups ?? []).length} 组`),
+                  ]);
+                }),
+                Object.keys(layout.presets ?? {}).length === 0
+                  ? h('div', { key: 'none', className: 'pgv-menu-hint' }, '还没有预设，用下面这行新建一个。')
+                  : null,
+                presetCreateRow(),
+              ])
+              : null,
           ]),
-          presetMenu === 'save'
-            ? h('div', { key: 'menu', className: 'pgv-menu' }, [
-              ...Object.keys(layout.presets ?? {}).map((slot) => {
-                const preset = (layout.presets ?? {})[slot];
-                const savedOn = Object.values(preset?.states ?? {}).filter(Boolean).length;
-                return h('button', {
-                  key: slot, type: 'button', className: 'pgv-menu-item',
-                  title: `覆盖保存：现在是 ${(layout.groups ?? []).length} 个分组，`
-                    + `这份预设里存的是 ${savedOn} 开、${(preset.groups ?? []).length} 个分组`,
-                  onClick: () => { savePreset(slot); setPresetMenu(null); },
-                }, [
-                  h('span', { key: 'n', className: 'pgv-menu-label' }, presetLabel(preset, slot)),
-                  h('span', { key: 's', className: 'pgv-menu-sub' },
-                    `${savedOn} 开 · ${(preset.groups ?? []).length} 组`),
-                ]);
-              }),
-              // No presets at all yet: point at the create row rather than
-              // showing an empty box, which reads like a bug.
-              Object.keys(layout.presets ?? {}).length === 0
-                ? h('div', { key: 'none', className: 'pgv-menu-hint' }, '还没有预设，用下面这行新建一个。')
-                : null,
-              presetCreateRow(),
-            ])
-            : null,
-        ]),
-        h('div', { key: 'presetApply', className: 'pgv-menu-wrap' }, [
-          h('button', {
-            key: 'btn', type: 'button',
-            className: 'pgv-btn' + (presetMenu === 'apply' ? ' is-open' : ''),
-            title: '把开关和分组恢复成某个预设里存的样子',
-            disabled: Boolean(applying),
-            onClick: () => { setPresetEdit(null); setPresetMenu(presetMenu === 'apply' ? null : 'apply'); },
-          }, [
-            h('span', { key: 'g', className: 'pgv-btn-glyph' }, '⚡'),
-            h('span', { key: 'l' }, applying ? `恢复中 ${applying.done}/${applying.total}` : '恢复预设'),
-          ]),
-          presetMenu === 'apply'
-            ? h('div', { key: 'menu', className: 'pgv-menu' }, [
-              ...Object.keys(layout.presets ?? {}).map((slot) => {
-                const preset = (layout.presets ?? {})[slot];
-                const impact = presetImpact(preset);
-                // Renaming swaps the whole row for the inline box, so the list
-                // never shows a stale label next to the field editing it.
-                const isRenaming = presetEdit?.mode === 'rename' && presetEdit.slot === slot;
-                return h('div', { key: slot, className: 'pgv-menu-rowwrap' }, [
-                  isRenaming
-                    ? presetEditRow()
-                    : h('div', { key: 'row', className: 'pgv-menu-row' }, [
-                      h('button', {
-                        key: 'go', type: 'button',
-                        className: 'pgv-menu-item',
-                        /*
-                         * The label says how much this click changes, not just
-                         * which preset it is. "恢复 预设1" is a promise;
-                         * "改12开关 · 8组" is measurable, and the difference
-                         * matters when one click flips a dozen switches and
-                         * rewrites the whole grouping.
-                         */
-                        title: [
-                          `用来恢复：会改 ${impact.switches} 个插件开关、${impact.components} 个组件`,
-                          impact.groups === null ? '（这份预设没有存分组）' : `分组换成预设里的 ${impact.groups} 个`,
-                          `备注 ${impact.notes} 条 · 标签 ${impact.tags} 组`,
-                        ].join('\n'),
-                        onClick: () => {
-                          setPresetMenu(null);
-                          applyPreset(slot);
-                        },
-                      }, [
-                        h('span', { key: 'n', className: 'pgv-menu-label' }, presetLabel(preset, slot)),
-                        h('span', { key: 's', className: 'pgv-menu-sub' }, [
-                          impact.switches > 0 ? `改${impact.switches}开关` : '开关一致',
-                          impact.groups === null ? null : `${impact.groups}组`,
-                        ].filter(Boolean).join(' · ')),
+          h('div', { key: 'presetApply', className: 'pgv-menu-wrap' }, [
+            h('button', {
+              key: 'btn', type: 'button',
+              className: 'pgv-btn pgv-btn-secondary' + (presetMenu === 'apply' ? ' is-open' : ''),
+              title: '把开关和分组恢复成某个预设里存的样子',
+              disabled: Boolean(applying),
+              onClick: () => { setPresetEdit(null); setPresetMenu(presetMenu === 'apply' ? null : 'apply'); },
+            }, [
+              h('span', { key: 'g', className: 'pgv-btn-icon-amber' }, ICONS.bolt(15)),
+              h('span', { key: 'l' }, applying ? `恢复中 ${applying.done}/${applying.total}` : '恢复预设'),
+            ]),
+            presetMenu === 'apply'
+              ? h('div', { key: 'menu', className: 'pgv-menu pgv-menu-right' }, [
+                ...Object.keys(layout.presets ?? {}).map((slot) => {
+                  const preset = (layout.presets ?? {})[slot];
+                  const impact = presetImpact(preset);
+                  const isRenaming = presetEdit?.mode === 'rename' && presetEdit.slot === slot;
+                  return h('div', { key: slot, className: 'pgv-menu-rowwrap' }, [
+                    isRenaming
+                      ? presetEditRow()
+                      : h('div', { key: 'row', className: 'pgv-menu-row' }, [
+                        h('button', {
+                          key: 'go', type: 'button',
+                          className: 'pgv-menu-item',
+                          title: [
+                            `用来恢复：会改 ${impact.switches} 个插件开关、${impact.components} 个组件`,
+                            impact.groups === null ? '（这份预设没有存分组）' : `分组换成预设里的 ${impact.groups} 个`,
+                            `备注 ${impact.notes} 条 · 标签 ${impact.tags} 组`,
+                          ].join('\n'),
+                          onClick: () => {
+                            setPresetMenu(null);
+                            applyPreset(slot);
+                          },
+                        }, [
+                          h('span', { key: 'n', className: 'pgv-menu-label' }, presetLabel(preset, slot)),
+                          h('span', { key: 's', className: 'pgv-menu-sub' }, [
+                            impact.switches > 0 ? `改${impact.switches}开关` : '开关一致',
+                            impact.groups === null ? null : `${impact.groups}组`,
+                          ].filter(Boolean).join(' · ')),
+                        ]),
+                        h('button', {
+                          key: 'rn', type: 'button', className: 'pgv-menu-rename',
+                          title: '给这个预设起个名字，比如「干活模式」',
+                          onClick: () => setPresetEdit({
+                            mode: 'rename', slot, value: preset?.name ?? '',
+                          }),
+                        }, '改名'),
+                        h('button', {
+                          key: 'del', type: 'button', className: 'pgv-menu-del',
+                          title: '删除这个预设（插件开关和分组不会动）',
+                          onClick: () => {
+                            if (!window.confirm(`删除${presetLabel(preset, slot)}？\n插件开关和分组不会变动。`)) return;
+                            deletePreset(slot);
+                          },
+                        }, '✕'),
                       ]),
-                      /*
-                       * Rename lives in this menu rather than the save menu: the
-                       * save menu writes, and mixing "overwrite this preset" with
-                       * "rename this preset" in one list is how you rename the
-                       * wrong one by accident.
-                       */
-                      h('button', {
-                        key: 'rn', type: 'button', className: 'pgv-menu-rename',
-                        title: '给这个预设起个名字，比如「干活模式」',
-                        onClick: () => setPresetEdit({
-                          mode: 'rename', slot, value: preset?.name ?? '',
-                        }),
-                      }, '改名'),
-                      h('button', {
-                        key: 'del', type: 'button', className: 'pgv-menu-del',
-                        title: '删除这个预设（插件开关和分组不会动）',
-                        onClick: () => {
-                          if (!window.confirm(`删除${presetLabel(preset, slot)}？\n插件开关和分组不会变动。`)) return;
-                          deletePreset(slot);
-                        },
-                      }, '✕'),
-                    ]),
-                ]);
-              }),
-              Object.keys(layout.presets ?? {}).length === 0
-                ? h('div', { key: 'none', className: 'pgv-menu-hint' }, '还没有预设，用下面这行新建一个。')
-                : null,
-              presetCreateRow(),
-            ])
-            : null,
+                  ]);
+                }),
+                Object.keys(layout.presets ?? {}).length === 0
+                  ? h('div', { key: 'none', className: 'pgv-menu-hint' }, '还没有预设，用下面这行新建一个。')
+                  : null,
+                presetCreateRow(),
+              ])
+              : null,
+          ]),
         ]),
-        h('span', { key: 'grow', className: 'pgv-grow' }),
-        /*
-         * No version label here: which release is installed is the official
-         * plugin page's job, and a version number in a working panel is noise.
-         * Storage mode still keeps its label because that one is only shown when
-         * something is actually wrong.
-         */
-        mode === 'local'
+      ]);
+
+      /**
+       * The update status right after "未分组": while the registry lookups are in
+       * flight it spins and counts, then it either reports the number of updatable
+       * plugins or states plainly that everything is current. Silent only when this
+       * profile has nothing DSH could update from a registry.
+       */
+      const updateBadge = updatePhase === 'probing'
+        ? h('span', {
+          key: 'upd',
+          className: 'pgv-update-stat is-checking',
+          title: updateProgress.total > 0
+            ? `正在向官方仓库查询 ${updateProgress.done}/${updateProgress.total} 个插件的版本…`
+            : '正在向官方仓库查询插件版本…',
+        }, [
+          h('span', { key: 'spin', className: 'pgv-spinner' }),
+          h('span', { key: 't' }, updateProgress.total > 0
+            ? `检查更新 ${updateProgress.done}/${updateProgress.total}`
+            : '检查更新…'),
+          updateProgress.found > 0
+            ? h('span', { key: 'f', className: 'pgv-update-stat-found' }, `已发现 ${updateProgress.found}`)
+            : null,
+        ])
+        : updatableCount > 0
           ? h('span', {
-            key: 'mode',
-            className: 'pgv-hint',
-            title: '后端存档接口要重启 DSH 才生效，现在暂存在浏览器里',
-          }, '暂存浏览器')
-          : null,
-        h('span', { key: 'sum', className: 'pgv-hint' },
+            key: 'upd',
+            className: 'pgv-update-stat is-found',
+            title: `有 ${updatableCount} 个插件能升到新版本，工具栏的「全部更新」可以一次升完`,
+          }, [
+            h('span', { key: 't' }, `可更新 ${updatableCount}`),
+            ignoredCount > 0
+              ? h('span', { key: 'i', className: 'pgv-update-stat-found' }, `已忽略 ${ignoredCount}`)
+              : null,
+          ])
+          : updatePhase === 'done'
+            ? h('span', {
+              key: 'upd',
+              className: 'pgv-update-stat is-current',
+              title: ignoredCount > 0
+                ? '查过了：能查的插件都是最新版，被忽略的那几个等下一个版本再提醒'
+                : '已经向官方仓库查过，所有能查的插件都是最新版',
+            }, ignoredCount > 0 ? `已是新版 · 忽略 ${ignoredCount}` : '已是新版')
+            : h('span', {
+              key: 'upd',
+              className: 'pgv-update-stat is-idle',
+              title: '不会自动联网检查，点工具栏的「检查更新」才去问官方仓库',
+            }, '未检查更新');
+
+      const statsRow = h('div', { key: 'stats', className: 'pgv-stats' }, [
+        h('p', { key: 'sum', className: 'pgv-stats-text' },
           phase === 'loading'
             ? '正在读取插件状态…'
             : [
@@ -2708,7 +2862,6 @@ window.__ModuleLoader__.load({
               h('span', { key: 'd1', className: 'pgv-sum-sep' }, '·'),
               h('span', {
                 key: 'third',
-                className: 'pgv-sum-stat',
                 title: '不是 DSH 官方自带的插件：本地插件和你自己装的都算',
               }, `第三方 ${thirdPartyCount}`),
               h('span', { key: 'd2', className: 'pgv-sum-sep' }, '·'),
@@ -2716,19 +2869,20 @@ window.__ModuleLoader__.load({
               h('span', { key: 'd3', className: 'pgv-sum-sep' }, '·'),
               h('span', {
                 key: 'ungrouped',
-                className: 'pgv-sum-stat' + (ungrouped.length > 0 ? ' is-warn' : ''),
+                className: ungrouped.length > 0 ? 'is-warn' : '',
                 title: '还没被分进任何组的插件',
               }, `未分组 ${ungrouped.length}`),
+              updateBadge,
             ]),
+        mode === 'local'
+          ? h('span', {
+            key: 'mode',
+            className: 'pgv-hint',
+            title: '后端存档接口要重启 DSH 才生效，现在暂存在浏览器里',
+          }, '暂存浏览器')
+          : null,
       ]);
 
-      /*
-       * Restore progress. A real progress bar rather than a "working…" label:
-       * a preset can carry a lot of groups, and the restore walks them one by
-       * one, so the user gets a measured "where is it" answer instead of a
-       * frozen toolbar. It sits under the notice slot, spans the panel width,
-       * and announces itself politely to assistive tech.
-       */
       const progressEl = applying
         ? h('div', {
           key: 'progress',
@@ -2757,22 +2911,136 @@ window.__ModuleLoader__.load({
         ])
         : null;
 
+      /**
+       * Batch update report: one line per plugin, collapsible, and a plain statement
+       * that the list only settles after the whole run — a per-plugin refresh would
+       * fire a registry lookup (and a full re-render) between every install.
+       */
+      const batchEl = batch
+        ? h('div', {
+          key: 'batch',
+          className: 'pgv-progress pgv-batch' + (batch.running ? '' : ' is-done'),
+        }, [
+          h('div', { key: 'head', className: 'pgv-progress-line' }, [
+            h('button', {
+              key: 'toggle',
+              type: 'button',
+              className: 'pgv-batch-toggle',
+              title: batchOpen ? '收起更新明细' : '展开更新明细',
+              onClick: () => setBatchOpen((prev) => !prev),
+            }, [
+              h('span', { key: 'chev', className: 'pgv-batch-chev' + (batchOpen ? ' is-open' : '') }, '›'),
+              h('span', { key: 't', className: 'pgv-progress-text' },
+                batch.running
+                  ? `正在更新插件 ${batch.done}/${batch.total}`
+                  : `更新完成：${batch.entries.filter((row) => row.state === '已更新').length} 个成功`
+                    + `${batch.entries.some((row) => row.state === '失败') ? `，${batch.entries.filter((row) => row.state === '失败').length} 个失败` : ''}`),
+            ]),
+            h('span', { key: 'right', className: 'pgv-batch-right' }, [
+              h('span', { key: 'pct', className: 'pgv-progress-pct' },
+                `${batch.total === 0 ? 100 : Math.round((batch.done / batch.total) * 100)}%`),
+              batch.running
+                ? null
+                : h('button', {
+                  key: 'close',
+                  type: 'button',
+                  className: 'pgv-batch-close',
+                  title: '关掉这张更新报告',
+                  onClick: () => {
+                    setBatch(null);
+                    dismissUpdateSession();
+                  },
+                }, '收起报告'),
+            ]),
+          ]),
+          h('div', { key: 'track', className: 'pgv-progress-track' },
+            h('span', {
+              key: 'fill',
+              className: 'pgv-progress-fill',
+              style: {
+                width: `${batch.total === 0 ? 100 : Math.round((batch.done / batch.total) * 100)}%`,
+              },
+            })),
+          batchOpen
+            ? h('div', { key: 'list', className: 'pgv-batch-list' }, [
+              ...batch.entries.map((row) => h('div', {
+                key: row.name,
+                className: 'pgv-batch-row is-' + (row.state === '已更新' ? 'ok' : row.state === '失败' ? 'err' : 'wait'),
+                title: row.name,
+              }, [
+                h('span', { key: 'n', className: 'pgv-batch-name' }, row.label),
+                h('span', { key: 'v', className: 'pgv-batch-ver' }, `${row.from} → ${row.to}`),
+                h('span', { key: 's', className: 'pgv-batch-state' }, row.state),
+                row.note
+                  ? h('span', { key: 'note', className: 'pgv-batch-note' }, row.note)
+                  : null,
+                row.ok || !row.note
+                  ? null
+                  : h('button', {
+                    key: 'copy',
+                    type: 'button',
+                    className: 'pgv-batch-copy',
+                    title: '复制这条报错',
+                    onClick: async () => {
+                      const text = `更新「${row.label}」失败：${row.from} → ${row.to}\n${row.note}`;
+                      const ok = await copyText(text);
+                      setCopied(ok ? row.name : `fail-${row.name}`);
+                      setTimeout(() => setCopied(null), 1600);
+                    },
+                  }, copied === row.name ? '已复制' : '复制'),
+              ])),
+              batch.entries.some((row) => row.state === '失败')
+                ? h('button', {
+                  key: 'copyfail',
+                  type: 'button',
+                  className: 'pgv-batch-copyall',
+                  title: '把所有失败的原因一起复制',
+                  onClick: async () => {
+                    const lines = batch.entries
+                      .filter((row) => !row.ok && row.note)
+                      .map((row) => `· ${row.label}（${row.from} → ${row.to}）：${row.note}`);
+                    const ok = await copyText(`插件更新失败：\n${lines.join('\n')}`);
+                    setCopied(ok ? '__all__' : '__all_fail__');
+                    setTimeout(() => setCopied(null), 1600);
+                  },
+                }, copied === '__all__' ? '已复制全部' : '复制全部失败原因')
+                : null,
+              h('p', { key: 'hint', className: 'pgv-batch-hint' },
+                batch.running
+                  ? '要等这一批全部更新完，清单和更新状态才会一起刷新。'
+                  : '清单已按更新后的版本重新读取。'),
+            ])
+            : null,
+        ])
+        : null;
+
       const noticeEl = notice
         ? h('div', {
           key: 'notice',
-          /*
-           * Three tones, not two. A preset save or a no-op apply is a success, and
-           * painting it the same amber as "this was overridden" trains the user to
-           * ignore the bar exactly when it matters.
-           */
           className: 'pgv-notice'
             + (notice.kind === 'error' ? ' is-error' : notice.kind === 'ok' ? ' is-ok' : ' is-warn'),
         }, [
-          h('span', { key: 'text' }, notice.text),
-          iconButton('x', '✕', '知道了', {
+          h('span', { key: 'text', className: 'pgv-notice-text' }, notice.text),
+          notice.kind === 'error'
+            ? h('button', {
+              key: 'copy',
+              type: 'button',
+              className: 'pgv-act',
+              title: '复制这条报错，方便贴给别人看',
+              onClick: async () => {
+                const ok = await copyText(notice.text);
+                setCopied(ok ? '__notice__' : '__notice_fail__');
+                setTimeout(() => setCopied(null), 1600);
+              },
+            }, copied === '__notice__' ? '已复制' : '复制报错')
+            : null,
+          h('button', {
+            key: 'x',
+            type: 'button',
+            className: 'pgv-act',
             title: '关闭这条提示',
             onClick: () => setNotice(null),
-          }),
+          }, '知道了'),
         ])
         : null;
 
@@ -2783,864 +3051,1142 @@ window.__ModuleLoader__.load({
             : '插件清单读取失败。分组仍可编辑，但看不到真实开关状态。')
         : null;
 
-      /*
-       * What the body renders depends on three states, in this order:
-       *   1. no groups at all          -> the "create your first group" prompt
-       *   2. searching, nothing matched -> the no-results empty state
-       *   3. otherwise                 -> the visible groups, then ungrouped
-       *
-       * The no-results state exists because an empty page and an empty search
-       * look identical otherwise, and the user cannot tell whether the plugin
-       * broke or simply had no match.
-       */
       const visibleGroups = searching ? groups.filter((group) => groupVisible(group)) : groups;
       const noMatches = searching && matchCount === 0;
 
       return h('div', { className: 'pgv-root' }, [
         h('style', { key: 'css' }, CSS),
-        header,
+        toolbar,
+        statsRow,
         progressEl,
+        batchEl,
         noticeEl,
         blocked,
-        groups.length === 0
-          ? h('p', { key: 'nogroups', className: 'pgv-empty' },
-            '还没有分组。点「＋ 新建分组」开始，然后把下面的插件拖进去。')
-          : noMatches
-            ? h('p', { key: 'nomatch', className: 'pgv-empty' },
-              `没有匹配「${query.trim()}」的插件或分组。`)
-            : visibleGroups.map((group) => renderGroup(group)),
-        visibleUngrouped.length > 0
-          ? h('section', { key: 'ungrouped', className: 'pgv-group is-ungrouped' }, [
-            h('header', { key: 'head', className: 'pgv-head' }, [
-              h('span', { key: 'accent', className: 'pgv-accent', style: { background: 'var(--dsw-alias-border-l2)' } }),
-              h('span', { key: 'title', className: 'pgv-grouptitle is-static' }, '未分组'),
-              /* Count describes the group, not the lens — see renderGroup. */
-              h('span', { key: 'count', className: 'pgv-count' }, String(ungrouped.length)),
-              h('span', { key: 'grow', className: 'pgv-grow' }),
-              h('span', { key: 'hint', className: 'pgv-hint' },
-                groups.length === 0
-                  ? '先新建一个分组，才能把插件分配进去'
-                  : '用「分配到」选组，或直接把插件拖进上面的分组'),
-            ]),
-            visibleUngrouped.map((bundle) => {
-              const tags = tagsOf(bundle.name);
-              const row = h('div', {
-                key: 'row',
-                className: 'pgv-row',
-                draggable: true,
-                onDragStart: () => setDrag({ kind: 'ungrouped', name: bundle.name }),
-                onDragEnd: () => setDrag(null),
-              }, [
-                statusDot(bundle.name, Boolean(bundle.enabled)),
-                h('span', { key: 'grip', className: 'pgv-grip', title: '按住拖动可直接拖进分组' }, '⠿'),
-                h('span', { key: 'name', className: 'pgv-name', title: bundle.name },
-                  h('span', { className: 'pgv-titlerow' }, [
-                    h('span', { key: 't', className: 'pgv-title' }, labelOf(bundle, bundle.name)),
-                    ...badgesOf(bundle).map((badge) => h('span', {
-                      key: badge.key,
-                      className: `pgv-badge is-${badge.kind}` + (badge.quiet ? ' is-quiet' : ''),
-                      title: badge.text,
-                    }, badge.label)),
-                    h('span', { key: 'tags', className: 'pgv-tags' }, tags.map((tag) => h('span', {
-                      key: tag.text,
-                      className: 'pgv-tag',
-                      style: { '--tag-color': tagColorOf(tag.color) },
-                      title: `点击删除标签「${tag.text}」`,
-                      onClick: (event) => {
-                        event.stopPropagation();
-                        removeTag(bundle.name, tag.text);
+        h('div', { key: 'cards', className: 'pgv-cards' }, [
+          groups.length === 0
+            ? h('p', { key: 'nogroups', className: 'pgv-empty pgv-card' },
+              '还没有分组。点「新建分组」开始，然后把下面的插件拖进去。')
+            : noMatches
+              ? h('p', { key: 'nomatch', className: 'pgv-empty pgv-card' },
+                `没有匹配「${query.trim()}」的插件或分组。`)
+              : visibleGroups.map((group) => renderGroup(group)),
+          visibleUngrouped.length > 0
+            ? h('article', { key: 'ungrouped', className: 'pgv-card is-ungrouped is-open' }, [
+              h('header', { key: 'head', className: 'pgv-head' }, [
+                h('div', { key: 'left', className: 'pgv-head-left is-static' }, [
+                  h('h2', { key: 'title', className: 'pgv-grouptitle' }, '未分组'),
+                  h('span', { key: 'count', className: 'pgv-count' }, String(ungrouped.length)),
+                ]),
+                h('span', { key: 'hint', className: 'pgv-hint' },
+                  groups.length === 0
+                    ? '先新建一个分组，才能把插件分配进去'
+                    : '用「分配到」选组，或直接把插件拖进上面的分组'),
+              ]),
+              h('div', { key: 'body', className: 'pgv-body' }, visibleUngrouped.map((bundle) => {
+                const tags = tagsOf(bundle.name);
+                const row = h('div', {
+                  key: 'row',
+                  className: 'pgv-row',
+                  draggable: true,
+                  onDragStart: (event) => {
+                    if (event.dataTransfer) {
+                      event.dataTransfer.effectAllowed = 'move';
+                      event.dataTransfer.setData('text/plain', bundle.name);
+                    }
+                    setDrag({ kind: 'ungrouped', name: bundle.name });
+                  },
+                  onDragEnd: () => setDrag(null),
+                }, [
+                  h('div', { key: 'info', className: 'pgv-info' }, [
+                    h('div', { key: 'top', className: 'pgv-titlerow' }, [
+                      h('span', { key: 'grip', className: 'pgv-grip', title: '按住拖动可直接拖进分组' }, '⠿'),
+                      h('span', {
+                        key: 'dot',
+                        className: 'pgv-dot' + (busy[bundle.name] ? ' is-busy' : bundle.enabled ? ' is-on' : ' is-off'),
+                        title: bundle.enabled ? '已启用' : '已禁用',
+                      }),
+                      h('span', { key: 't', className: 'pgv-title', title: bundle.name }, labelOf(bundle, bundle.name)),
+                      ...badgesOf(bundle).map((badge) => h('span', {
+                        key: badge.key,
+                        className: `pgv-badge is-${badge.kind}` + (badge.quiet ? ' is-quiet' : ''),
+                        title: badge.text,
+                      }, badge.label)),
+                      renderUpdateControl(bundle, bundle.name),
+                      tags.length > 0
+                        ? h('span', { key: 'tags', className: 'pgv-tags' }, tags.map((tag) => h('span', {
+                          key: tag.text,
+                          className: 'pgv-tag',
+                          style: { '--tag-color': tagColorOf(tag.color), '--tag-bg': tagBgOf(tag.color) },
+                          title: `点击删除标签「${tag.text}」`,
+                          onClick: (event) => {
+                            event.stopPropagation();
+                            removeTag(bundle.name, tag.text);
+                          },
+                        }, tag.text)))
+                        : null,
+                    ]),
+                    noting?.name === bundle.name
+                      ? h('div', { key: 'noteedit', className: 'pgv-noteedit' }, [
+                        h('input', {
+                          key: 'input',
+                          className: 'pgv-note-input',
+                          value: noting.text,
+                          autoFocus: true,
+                          placeholder: '写一条中文备注，留空则恢复原始简介',
+                          onChange: (event) => setNoting({ name: bundle.name, text: event.target.value }),
+                          onBlur: () => { setNote(bundle.name, noting.text); setNoting(null); },
+                          onKeyDown: (event) => {
+                            if (event.key === 'Enter') { setNote(bundle.name, noting.text); setNoting(null); }
+                            if (event.key === 'Escape') setNoting(null);
+                          },
+                        }),
+                      ])
+                      : h('p', {
+                        key: 'desc',
+                        className: 'pgv-desc' + ((layout.notes ?? {})[bundle.name] ? ' is-note' : ''),
+                      }, describeRow(bundle, bundle.name)),
+                  ]),
+                  h('div', { key: 'right', className: 'pgv-row-right' }, [
+                    h('select', {
+                      key: 'select',
+                      className: 'pgv-select',
+                      value: '',
+                      disabled: groups.filter((group) => !group.locked).length === 0,
+                      title: groups.length === 0
+                        ? '还没有分组，先在顶部新建一个'
+                        : groups.filter((group) => !group.locked).length === 0
+                          ? '现有分组都已锁定，解锁后才能加入插件'
+                          : '选择要把这个插件放进哪个分组',
+                      onChange: (event) => {
+                        const groupId = event.target.value;
+                        if (groupId) assignTo(groupId, bundle.name);
+                        event.target.value = '';
                       },
                     }, [
-                      h('span', { key: 'dot', className: 'pgv-tag-dot' }),
-                      h('span', { key: 'text' }, tag.text),
-                    ]))),
-                  ]),
-                  noting?.name === bundle.name
-                    ? h('span', { key: 'noteedit', className: 'pgv-noteedit' }, [
-                      h('input', {
-                        key: 'input',
-                        className: 'pgv-note-input',
-                        value: noting.text,
-                        autoFocus: true,
-                        placeholder: '写一条中文备注，留空则恢复原始简介',
-                        onChange: (event) => setNoting({ name: bundle.name, text: event.target.value }),
-                        onBlur: () => { setNote(bundle.name, noting.text); setNoting(null); },
-                        onKeyDown: (event) => {
-                          if (event.key === 'Enter') { setNote(bundle.name, noting.text); setNoting(null); }
-                          if (event.key === 'Escape') setNoting(null);
+                      h('option', { key: '', value: '', disabled: true },
+                        groups.length === 0
+                          ? '暂无分组'
+                          : groups.filter((group) => !group.locked).length === 0
+                            ? '分组都已锁定'
+                            : '分配到…'),
+                      ...groups.map((group) => h('option', {
+                        key: group.id,
+                        value: group.id,
+                        disabled: Boolean(group.locked),
+                      }, group.locked ? `${group.name}（已锁定）` : group.name)),
+                    ]),
+                    h('div', { key: 'actions', className: 'pgv-actions' }, [
+                      iconButton('mark', ICONS.tag(14), tags.length ? '改标签' : '标签', {
+                        textOnly: true,
+                        title: tags.length
+                          ? `当前标签：${tags.map((tag) => tag.text).join('、')}（点击修改）`
+                          : '给这个插件加一个带颜色的文字标签',
+                        onClick: () => {
+                          setMarking(marking === bundle.name ? null : bundle.name);
+                          setTagDraft({ name: bundle.name, text: '', color: 'blue' });
                         },
                       }),
-                    ])
-                    : h('span', { key: 'desc', className: 'pgv-id' + ((layout.notes ?? {})[bundle.name] ? ' is-note' : '') },
-                      describeRow(bundle, bundle.name))),
-                h('span', { key: 'assign', className: 'pgv-assign' }, [
-                  h('span', { key: 'label', className: 'pgv-assign-label' }, '分配到'),
-                  h('select', {
-                    key: 'select',
-                    className: 'pgv-select',
-                    value: '',
-                    disabled: groups.filter((group) => !group.locked).length === 0,
-                    title: groups.length === 0
-                      ? '还没有分组，先在顶部新建一个'
-                      : groups.filter((group) => !group.locked).length === 0
-                        ? '现有分组都已锁定，解锁后才能加入插件'
-                        : '选择要把这个插件放进哪个分组',
-                    onChange: (event) => {
-                      const groupId = event.target.value;
-                      if (groupId) assignTo(groupId, bundle.name);
-                      event.target.value = '';
-                    },
-                  }, [
-                    h('option', { key: '', value: '', disabled: true },
-                      groups.length === 0
-                        ? '暂无分组'
-                        : groups.filter((group) => !group.locked).length === 0
-                          ? '分组都已锁定'
-                          : '选择分组…'),
-                    ...groups.map((group) => h('option', {
-                      key: group.id,
-                      value: group.id,
-                      disabled: Boolean(group.locked),
-                    }, group.locked ? `${group.name}（已锁定）` : group.name)),
+                      iconButton('note', ICONS.note(14), (layout.notes ?? {})[bundle.name] ? '改备注' : '备注', {
+                        textOnly: true,
+                        title: (layout.notes ?? {})[bundle.name]
+                          ? '修改这条备注（会覆盖插件原始简介）'
+                          : '给这个插件写一条备注，覆盖原始简介',
+                        onClick: () => setNoting({ name: bundle.name, text: (layout.notes ?? {})[bundle.name] ?? '' }),
+                      }),
+                      openPackage
+                        ? iconButton('open', ICONS.northEast(13), '详情', {
+                          glyphRight: true,
+                          title: '跳到官方「已安装」页并打开这个插件的详情页',
+                          onClick: () => openPackage(bundle.name),
+                        })
+                        : null,
+                    ]),
+                    switchFor(bundle.name, Boolean(bundle.enabled), busy[bundle.name], busy[bundle.name], lockReasonOf(bundle)),
                   ]),
-                ]),
-                openPackage
-                  ? iconButton('open', '↗', '详情', {
-                    title: '跳到官方「已安装」页并打开这个插件的详情页',
-                    onClick: () => openPackage(bundle.name),
-                  })
-                  : null,
-                iconButton('mark', ICONS.tag(13), tags.length ? '改标签' : '标签', {
-                  title: tags.length
-                    ? `当前标签：${tags.map((tag) => tag.text).join('、')}（点击修改）`
-                    : '给这个插件加一个带颜色的文字标签',
-                  tone: 'tag',
-                  onClick: () => {
-                    setMarking(marking === bundle.name ? null : bundle.name);
-                    setTagDraft({ name: bundle.name, text: '', color: 'blue' });
-                  },
-                }),
-                iconButton('note', ICONS.note(13), (layout.notes ?? {})[bundle.name] ? '改备注' : '备注', {
-                  title: (layout.notes ?? {})[bundle.name]
-                    ? '修改这条备注（会覆盖插件原始简介）'
-                    : '给这个插件写一条备注，覆盖原始简介',
-                  tone: 'note',
-                  onClick: () => setNoting({ name: bundle.name, text: (layout.notes ?? {})[bundle.name] ?? '' }),
-                }),
-                switchFor(bundle.name, Boolean(bundle.enabled), busy[bundle.name], busy[bundle.name], lockReasonOf(bundle)),
-              ]);
+                ]);
 
-              // Same wrapper shape as a grouped member, so the tag editor can
-              // open under an ungrouped row too.
-              return h('div', { key: bundle.name, className: 'pgv-item' }, [
-                row,
-                marking === bundle.name
-                  ? h('div', { key: 'tagslot', className: 'pgv-tagslot' }, renderTagEditor(bundle.name, tags))
-                  : null,
-              ]);
-            }),
-          ])
-          : null,
+                return h('div', { key: bundle.name, className: 'pgv-item' }, [
+                  row,
+                  marking === bundle.name
+                    ? h('div', { key: 'tagslot', className: 'pgv-tagslot' }, renderTagEditor(bundle.name, tags))
+                    : null,
+                ]);
+              })),
+            ])
+            : null,
+        ]),
       ]);
     }
 
     // --------------------------------------------------------------------- css
 
     const CSS = `
-.pgv-root { display: flex; flex-direction: column; gap: 12px; padding: 6px 0 28px; }
-.pgv-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.pgv-grow { flex: 1 1 auto; }
-.pgv-sep {
-  width: 1px; height: 18px; flex: 0 0 auto;
-  background: var(--dsw-alias-border-l1);
-  margin: 0 2px;
-}
-.pgv-hint { font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.pgv-root {
+  --pgv-primary: #A1D489;
+  --pgv-on-primary: #0D3900;
+  --pgv-primary-hover: #7FB069;
+  --pgv-surface: #1B1E22;
+  --pgv-surface-low: #22262B;
+  --pgv-surface-mid: #282C32;
+  --pgv-surface-high: #30353C;
+  --pgv-surface-highest: #3A4048;
+  --pgv-text: #E2E4E8;
+  --pgv-text-muted: #9CA3AF;
+  --pgv-border: #373D45;
+  --pgv-ok: #7FB069;
+  --pgv-warn: #E59866;
+  --pgv-err: #E06C75;
+  --pgv-amber-bg: #362B1A;
+  --pgv-amber-fg: #FCD34D;
+  --pgv-blue-bg: #1E2D42;
+  --pgv-blue-fg: #8AB4F8;
+  --pgv-green-bg: #1D3324;
+  --pgv-green-fg: #81C995;
+  --pgv-red-bg: #3B2024;
+  --pgv-red-fg: #F28B82;
 
-/*
- * Search field. Sized to sit in the toolbar row without pushing the page stats
- * off it: the bar already carries six controls, so this is deliberately a
- * fixed, modest width rather than a flexible one. It grows a little on focus
- * (see below) because that is when the user is typing and needs the room.
- */
-.pgv-search {
-  display: inline-flex; align-items: center; gap: 6px;
-  width: 208px; flex: 0 0 auto;
-  padding: 0 8px 0 10px; border-radius: 9px;
-  background: var(--dsw-alias-bg-layer-2);
-  border: 1px solid var(--dsw-alias-border-l1);
-  transition: width .16s ease, border-color .12s ease, background .12s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 6px 0 28px;
+  color: var(--pgv-text);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
 }
-.pgv-search:focus-within {
-  width: 268px;
-  background: var(--dsw-alias-bg-layer-1);
-  border-color: var(--dsw-alias-border-l2);
+
+/* Toolbar */
+.pgv-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.pgv-presets-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pgv-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  padding: 7px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out;
+}
+.pgv-btn:disabled { opacity: .4; cursor: not-allowed; }
+.pgv-btn-sm { padding: 5px 10px; font-size: 12px; }
+.pgv-btn-primary {
+  background: var(--pgv-primary);
+  color: var(--pgv-on-primary);
+}
+.pgv-btn-primary:hover:not(:disabled) {
+  background: var(--pgv-primary-hover);
+}
+.pgv-btn-ghost {
+  background: transparent;
+  color: var(--pgv-text-muted);
+  padding: 7px 10px;
+}
+.pgv-btn-ghost:hover:not(:disabled) {
+  background: var(--pgv-surface-mid);
+  color: var(--pgv-text);
+}
+.pgv-btn-secondary {
+  background: var(--pgv-surface-mid);
+  color: var(--pgv-text);
+  border-color: var(--pgv-border);
+}
+.pgv-btn-secondary:hover:not(:disabled),
+.pgv-btn-secondary.is-open {
+  background: var(--pgv-surface-high);
+}
+.pgv-btn-icon-muted { display: inline-flex; color: var(--pgv-text-muted); }
+.pgv-btn-icon-amber { display: inline-flex; color: var(--pgv-amber-fg); }
+
+/* Search box */
+.pgv-search {
+  position: relative;
+  flex: 1 1 220px;
+  min-width: 200px;
+  display: flex;
+  align-items: center;
 }
 .pgv-search-icon {
-  font-size: 14px; line-height: 1; flex: 0 0 auto;
-  color: var(--dsw-alias-label-secondary);
+  position: absolute;
+  left: 11px;
+  display: inline-flex;
+  color: var(--pgv-text-muted);
+  pointer-events: none;
 }
 .pgv-search-input {
-  /* The wrapper is the visible field, so the input itself is chrome-less. */
-  appearance: none; -webkit-appearance: none;
-  flex: 1 1 auto; min-width: 0;
-  font: inherit; font-size: 13px; line-height: 1;
-  padding: 8px 0; border: 0; outline: 0; background: transparent;
-  color: var(--dsw-alias-label-primary);
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  padding: 6px 28px 6px 34px;
+  border-radius: 6px;
+  background: var(--pgv-surface-low);
+  border: 1px solid var(--pgv-border);
+  color: var(--pgv-text);
+  outline: none;
+  transition: border-color 120ms ease-out, background 120ms ease-out;
 }
-.pgv-search-input::placeholder { color: var(--dsw-alias-label-secondary); opacity: .85; }
-/* Chromium draws its own clear button for type=search; ours replaces it. */
+.pgv-search-input::placeholder { color: var(--pgv-text-muted); }
+.pgv-search-input:focus { border-color: var(--pgv-primary); }
 .pgv-search-input::-webkit-search-cancel-button { display: none; }
 .pgv-search-clear {
-  flex: 0 0 auto; font: inherit; font-size: 15px; line-height: 1;
-  width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%;
-  cursor: pointer; background: var(--dsw-alias-border-l2);
-  color: var(--dsw-alias-label-primary);
+  position: absolute;
+  right: 8px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pgv-surface-highest);
+  color: var(--pgv-text);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
 }
-.pgv-search-clear:hover { background: var(--dsw-alias-border-l1); }
 
-.pgv-btn {
-  font: inherit; font-size: 13px; line-height: 1;
-  padding: 8px 13px; border-radius: 9px; cursor: pointer;
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-layer-2);
-  border: 1px solid var(--dsw-alias-border-l1);
-  transition: background .12s ease, border-color .12s ease;
-}
-.pgv-btn:hover { background: var(--dsw-alias-bg-layer-1); border-color: var(--dsw-alias-border-l2); }
-.pgv-btn-primary { border-color: var(--dsw-alias-brand-primary); }
-
-.pgv-group {
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 12px;
-  background: var(--dsw-alias-bg-layer-1);
-  overflow: hidden;
-}
-.pgv-group.is-ungrouped { border-style: dashed; }
-/*
- * The header is the louder surface: raised background, a heavier title, and a
- * bottom rule. Rows below sit on the quieter group background inside a body that
- * carries the group's colour as a spine, so header and members never read as the
- * same kind of row.
- */
-.pgv-head {
-  display: flex; align-items: center; gap: 9px;
-  padding: 12px 14px;
-  min-height: 48px;
-  background: var(--dsw-alias-bg-layer-2);
-  border-bottom: 1px solid var(--dsw-alias-border-l2);
-  cursor: grab;
-}
-.pgv-head:active { cursor: grabbing; }
-.pgv-head:hover { background: var(--dsw-alias-bg-overlay); }
-.pgv-accent { width: 4px; height: 20px; border-radius: 3px; flex: 0 0 auto; }
-/* Member body: coloured spine on the left, rows on a recessed background. */
-.pgv-body {
+/* Stats row */
+.pgv-stats {
   display: flex;
-  align-items: stretch;
-  background: var(--dsw-alias-bg-base);
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px;
 }
-.pgv-spine {
-  flex: 0 0 auto;
-  width: 3px;
-  opacity: .85;
+.pgv-stats-text {
+  margin: 0;
+  font-size: 12px;
+  color: var(--pgv-text-muted);
+  font-variant-numeric: tabular-nums;
 }
-.pgv-rows { flex: 1 1 auto; min-width: 0; }
-.pgv-grip { opacity: .45; font-size: 13px; line-height: 1; user-select: none; }
+.pgv-sum-sep { margin: 0 6px; opacity: .5; }
+.pgv-stats-text .is-warn { color: var(--pgv-warn); }
+.pgv-update-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pgv-update-stat.is-checking {
+  background: var(--pgv-surface-high);
+  color: var(--pgv-text-muted);
+}
+.pgv-update-stat.is-found {
+  background: var(--pgv-green-bg);
+  color: var(--pgv-green-fg);
+}
+.pgv-update-stat.is-current {
+  background: transparent;
+  color: var(--pgv-text-muted);
+  opacity: .8;
+}
+/* Before the first check: say so plainly rather than leaving a silent gap. */
+.pgv-update-stat.is-idle {
+  background: transparent;
+  color: var(--pgv-text-muted);
+  opacity: .65;
+}
+.pgv-update-stat-found { color: var(--pgv-primary); opacity: .9; }
+.pgv-spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  border: 1.5px solid currentColor;
+  border-top-color: transparent;
+  animation: pgv-spin 720ms linear infinite;
+}
+@keyframes pgv-spin { to { transform: rotate(360deg); } }
+.pgv-hint { font-size: 12px; color: var(--pgv-text-muted); }
+
+/* Cards */
+.pgv-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pgv-card {
+  border-radius: 10px;
+  background: var(--pgv-surface-low);
+  border: 1px solid var(--pgv-border);
+  overflow: visible;
+}
+.pgv-card.is-ungrouped { border-style: dashed; }
+
+.pgv-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 120ms ease-out;
+}
+.pgv-card.is-open > .pgv-head {
+  background: var(--pgv-surface-mid);
+  border-bottom: 1px solid var(--pgv-border);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.pgv-head:hover { background: var(--pgv-surface-mid); }
+/* 锁定的组拖不动，但照样能点开合，所以指针还是手型。 */
+.pgv-card.is-locked > .pgv-head { cursor: pointer; }
+/* 「未分组」那张卡没有开合，别摆出可点的样子。 */
+.pgv-card.is-ungrouped > .pgv-head { cursor: default; }
+
+.pgv-head-left {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* 整个标题栏都是开合热区（onClick 挂在 .pgv-head 上），这里只把箭头
+     和组名自己撑开，不再单独圈一块点击区。 */
+  align-self: stretch;
+  cursor: pointer;
+}
+.pgv-card.is-locked > .pgv-head-left { cursor: default; }
+.pgv-head-left.is-static { cursor: default; }
+.pgv-chev-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-left: -3px;
+  border-radius: 6px;
+  color: var(--pgv-text-muted);
+  transition: transform 120ms ease-out, background 120ms ease-out;
+}
+.pgv-head-left:hover .pgv-chev-icon { background: var(--pgv-surface-high); }
+.pgv-chev-icon.is-open { transform: rotate(90deg); }
+
 .pgv-grouptitle {
-  font: inherit; font-size: 13.5px; font-weight: 600;
-  background: none; border: none; padding: 2px 4px; border-radius: 6px;
-  color: var(--dsw-alias-label-primary); cursor: text;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 22px;
+  color: var(--pgv-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.pgv-grouptitle:hover { background: var(--dsw-alias-bg-base); }
-.pgv-grouptitle.is-static { cursor: default; }
-.pgv-grouptitle.is-static:hover { background: none; }
 .pgv-input {
-  font: inherit; font-size: 13.5px; font-weight: 600;
-  padding: 3px 7px; border-radius: 6px;
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-base);
-  border: 1px solid var(--dsw-alias-brand-primary);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 6px;
+  color: var(--pgv-text);
+  background: var(--pgv-surface);
+  border: 1px solid var(--pgv-primary);
+  outline: none;
   min-width: 140px;
 }
+
+.pgv-partdot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+}
+.pgv-partdot.is-all { background: var(--pgv-ok); }
+.pgv-partdot.is-partial { background: var(--pgv-warn); }
+.pgv-partdot.is-none { background: var(--pgv-err); }
+.pgv-partdot.is-idle,
+.pgv-partdot.is-empty { background: var(--pgv-surface-highest); }
+
 .pgv-count {
-  font-size: 11.5px; color: var(--dsw-alias-label-secondary);
-  border: 1px solid var(--dsw-alias-border-l1);
-  border-radius: 999px; padding: 1px 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--pgv-text-muted);
+  font-variant-numeric: tabular-nums;
 }
-/*
- * Health colouring for an a/b ratio. The digits stay because they say how big
- * the thing being measured is; the hue says whether that number is good, and it
- * is never the only signal — every badge repeats it in its tooltip.
- */
-.pgv-count.is-all {
-  color: var(--dsw-alias-state-success-primary);
-  border-color: var(--dsw-alias-state-success-primary);
+
+/* 组头那份「可更新 N」：只亮一颗绿胶囊，不抢组名和操作区的位置。 */
+.pgv-group-update {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--pgv-green-bg);
+  color: var(--pgv-green-fg);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: default;
 }
-.pgv-count.is-partial {
-  color: var(--dsw-alias-state-warn-primary);
-  border-color: var(--dsw-alias-state-warn-primary);
+.pgv-group-update > span {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: currentColor;
 }
-.pgv-count.is-none {
-  color: var(--dsw-alias-state-error-primary);
-  border-color: var(--dsw-alias-state-error-primary);
+
+.pgv-head-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
 }
-.pgv-count.is-empty { opacity: .7; }
-/* Toolbar statistics: separators and the two counts that carry extra meaning. */
-.pgv-sum-sep { opacity: .45; margin: 0 2px; }
-.pgv-sum-stat.is-warn { color: var(--dsw-alias-state-warn-primary); }
-/* Preset menus: a button that expands a two-item list below itself. */
-.pgv-menu-wrap { position: relative; display: inline-flex; }
-.pgv-btn.is-open {
-  color: var(--dsw-alias-label-primary);
-  border-color: var(--dsw-alias-brand-primary);
+.pgv-head-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--pgv-primary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease-out;
+}
+.pgv-head-add:hover { background: var(--pgv-surface-high); }
+
+.pgv-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pgv-text-muted);
+  cursor: pointer;
+  transition: background 120ms ease-out, color 120ms ease-out, opacity 120ms ease-out;
+}
+.pgv-icon-btn:hover,
+.pgv-icon-btn.is-active {
+  background: var(--pgv-surface-high);
+  color: var(--pgv-text);
+}
+.pgv-icon-btn.is-locked-btn {
+  background: var(--pgv-amber-bg);
+  color: var(--pgv-amber-fg);
+}
+.pgv-icon-btn.is-locked-btn:hover { opacity: .88; }
+
+/* Group body & rows */
+.pgv-body {
+  display: flex;
+  flex-direction: column;
+}
+.pgv-item + .pgv-item {
+  border-top: 1px solid var(--pgv-border);
+}
+.pgv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+  transition: background 120ms ease-out;
+}
+.pgv-row:hover { background: var(--pgv-surface-mid); }
+.pgv-row.is-dragging { opacity: .4; }
+/* 拖到这一行上：一条主线贴顶，表示会插到它前面。 */
+.pgv-row.is-drop-target {
+  background: var(--pgv-surface-high);
+  box-shadow: inset 0 2px 0 0 var(--pgv-primary);
+}
+.pgv-row.is-locked { cursor: default; }
+
+.pgv-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.pgv-titlerow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.pgv-grip {
+  font-size: 12px;
+  color: var(--pgv-text-muted);
+  opacity: .55;
+  cursor: grab;
+  user-select: none;
+}
+/* 分组标题上的把手：单独一块可拖区，点头部其余地方只开合，不会误拖。 */
+.pgv-group-grip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 22px;
+  margin-left: 4px;
+  margin-right: -4px;
+  padding: 0 2px;
+  border-radius: 5px;
+  font-size: 13px;
+  line-height: 1;
+  transition: background 120ms ease-out, opacity 120ms ease-out;
+}
+.pgv-group-grip:hover { opacity: 1; background: var(--pgv-surface-high); }
+.pgv-group-grip:active { cursor: grabbing; }
+.pgv-group-grip.is-disabled { opacity: .3; cursor: default; }
+.pgv-card.is-dragging { opacity: .45; }
+/* 拖到哪张卡上，哪张卡描边：不然只能靠鼠标位置猜。 */
+.pgv-card.is-drop-target {
+  outline: 1px dashed var(--pgv-primary);
+  outline-offset: -1px;
+}
+.pgv-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+}
+.pgv-dot.is-on { background: var(--pgv-ok); }
+.pgv-dot.is-off { background: var(--pgv-surface-highest); }
+.pgv-dot.is-busy { background: var(--pgv-warn); }
+
+.pgv-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 22px;
+  color: var(--pgv-text);
+}
+
+.pgv-desc {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--pgv-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pgv-desc.is-note { color: var(--pgv-primary); }
+
+/* Badges & Tags */
+.pgv-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  background: var(--pgv-surface-high);
+  color: var(--pgv-text-muted);
+  white-space: nowrap;
+}
+.pgv-badge.is-official { background: var(--pgv-blue-bg); color: var(--pgv-blue-fg); }
+.pgv-badge.is-ok-count { background: var(--pgv-surface-high); color: var(--pgv-text-muted); }
+.pgv-badge.is-partial-count { background: var(--pgv-amber-bg); color: var(--pgv-amber-fg); }
+.pgv-badge.is-broken { background: var(--pgv-red-bg); color: var(--pgv-red-fg); }
+.pgv-badge.is-off-count { background: var(--pgv-surface-high); color: var(--pgv-text-muted); opacity: .7; }
+.pgv-badge.is-locked { border: 1px dashed var(--pgv-border); background: transparent; }
+.pgv-badge.is-quiet { opacity: .6; }
+.pgv-badge.is-quiet:hover { opacity: 1; }
+
+.pgv-update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(161, 212, 137, .35);
+  background: var(--pgv-green-bg);
+  color: var(--pgv-green-fg);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: opacity 120ms ease-out;
+}
+.pgv-update-pill:hover:not(:disabled) { opacity: .88; }
+.pgv-update-pill:disabled { opacity: .5; cursor: wait; }
+.pgv-update-ver { white-space: nowrap; }
+.pgv-update-act {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(129, 201, 149, .18);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.pgv-update-pill.is-detour {
+  border-color: var(--pgv-border);
+  background: var(--pgv-surface-high);
+  color: var(--pgv-text-muted);
+}
+.pgv-update-pill.is-detour .pgv-update-act { background: rgba(255, 255, 255, .06); }
+/* Skipped on purpose: readable, but deliberately quieter than a pending update. */
+.pgv-update-pill.is-ignored {
+  border-color: var(--pgv-border);
+  background: transparent;
+  color: var(--pgv-text-muted);
+  opacity: .75;
+}
+.pgv-update-pill.is-ignored:hover { opacity: 1; }
+
+.pgv-tags { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pgv-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 16px;
+  color: var(--tag-color);
+  background: var(--tag-bg);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.pgv-tag.is-locked { cursor: default; }
+.pgv-tag-x {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 10px;
+  padding: 0 0 0 2px;
+  cursor: pointer;
+  opacity: .75;
+}
+.pgv-tag-x:hover { opacity: 1; }
+
+/* Row right controls */
+.pgv-row-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 0 auto;
+}
+.pgv-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.pgv-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--pgv-text-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease-out, color 120ms ease-out;
+}
+.pgv-act:hover:not(:disabled) {
+  background: var(--pgv-surface-high);
+  color: var(--pgv-text);
+}
+.pgv-act.is-danger:hover:not(:disabled) { color: var(--pgv-err); }
+.pgv-act.is-text {
+  /* 标签 / 改标签 只差一个字，宽度却差一截；给个定宽的方框、文字居中，
+     这样每行的标签、备注、移出都竖着对齐，挤的是简介那一栏的宽度。 */
+  width: 64px;
+  padding: 5px 0;
+  white-space: nowrap;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+.pgv-act-glyph { display: inline-flex; align-items: center; }
+
+/* Minimal toggle switch */
+.pgv-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 36px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pgv-surface-highest);
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background 120ms ease-out, opacity 120ms ease-out;
+}
+.pgv-switch[data-on="true"] { background: var(--pgv-primary); }
+.pgv-switch:disabled { opacity: .4; cursor: not-allowed; }
+.pgv-switch.is-protected { opacity: .5; cursor: not-allowed; }
+.pgv-switch-thumb {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--pgv-text-muted);
+  transform: translateX(3px);
+  transition: transform 120ms ease-out, background 120ms ease-out;
+}
+.pgv-switch[data-on="true"] .pgv-switch-thumb {
+  transform: translateX(19px);
+  background: var(--pgv-on-primary);
+}
+
+/* Menus */
+.pgv-menu-wrap,
+.pgv-gmenu-wrap {
+  position: relative;
+  display: inline-flex;
 }
 .pgv-menu {
-  position: absolute; top: calc(100% + 6px); left: 0; z-index: 20;
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
   min-width: 210px;
-  display: flex; flex-direction: column; gap: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   padding: 6px;
   border-radius: 10px;
-  background: var(--dsw-alias-bg-overlay);
-  border: 1px solid var(--dsw-alias-border-l2);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, .35);
+  background: var(--pgv-surface-high);
+  border: 1px solid var(--pgv-border);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, .42);
 }
+.pgv-menu-right { left: auto; right: 0; }
 .pgv-menu-item {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  font: inherit; font-size: 12.5px; text-align: left;
-  padding: 8px 10px; border-radius: 7px; cursor: pointer;
-  color: var(--dsw-alias-label-primary);
-  background: transparent; border: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--pgv-text);
+  cursor: pointer;
 }
-.pgv-menu-item:hover:not(:disabled) { background: var(--dsw-alias-bg-layer-2); }
+.pgv-menu-item:hover:not(:disabled) { background: var(--pgv-surface-highest); }
 .pgv-menu-item:disabled { opacity: .4; cursor: not-allowed; }
+.pgv-menu-item.is-danger { color: var(--pgv-err); }
 .pgv-menu-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pgv-menu-sub {
-  flex: 0 0 auto; font-size: 11px;
-  color: var(--dsw-alias-label-secondary);
-}
-/* One preset row: the apply target plus its rename affordance. */
-.pgv-menu-row { display: flex; align-items: center; gap: 2px; }
-.pgv-menu-row .pgv-menu-item { flex: 1 1 auto; min-width: 0; }
-.pgv-menu-rename {
-  flex: 0 0 auto;
-  font: inherit; font-size: 11px; cursor: pointer;
-  padding: 6px 8px; border-radius: 6px;
-  color: var(--dsw-alias-label-secondary);
-  background: transparent; border: 1px solid var(--dsw-alias-border-l1);
-}
-.pgv-menu-rename:hover {
-  color: var(--dsw-alias-label-primary);
-  border-color: var(--dsw-alias-border-l2);
-}
-/* v0.4: unlimited presets need a delete affordance per row. */
+.pgv-menu-sub { flex: 0 0 auto; font-size: 11px; color: var(--pgv-text-muted); }
 .pgv-menu-rowwrap { display: block; }
+.pgv-menu-row { display: flex; align-items: center; gap: 4px; }
+.pgv-menu-row .pgv-menu-item { flex: 1 1 auto; min-width: 0; }
+.pgv-menu-rename,
 .pgv-menu-del {
   flex: 0 0 auto;
-  font: inherit; font-size: 11px; cursor: pointer;
-  padding: 6px 8px; border-radius: 6px;
-  color: var(--dsw-alias-label-secondary);
-  background: transparent; border: 1px solid var(--dsw-alias-border-l1);
+  font: inherit;
+  font-size: 11px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--pgv-border);
+  background: transparent;
+  color: var(--pgv-text-muted);
+  cursor: pointer;
 }
-.pgv-menu-del:hover {
-  color: var(--dsw-alias-state-error-primary, #e05252);
-  border-color: var(--dsw-alias-state-error-primary, #e05252);
-}
-/* The last line of both menus: create a preset. */
+.pgv-menu-rename:hover { color: var(--pgv-text); background: var(--pgv-surface-highest); }
+.pgv-menu-del:hover { color: var(--pgv-err); border-color: var(--pgv-err); }
 .pgv-menu-new {
-  border-top: 1px solid var(--dsw-alias-border-l1);
-  margin-top: 4px; padding-top: 10px;
-  border-radius: 0 0 7px 7px;
+  border-top: 1px solid var(--pgv-border);
+  margin-top: 4px;
+  padding-top: 9px;
+  border-radius: 0 0 6px 6px;
 }
-.pgv-menu-hint {
-  padding: 6px 10px 2px;
-  font-size: 11.5px; line-height: 1.6;
-  color: var(--dsw-alias-label-secondary);
-}
-/* Inline name box, replacing window.prompt (unsupported in Electron). */
-.pgv-menu-edit { display: flex; align-items: center; gap: 4px; }
+.pgv-menu-hint { padding: 6px 10px 2px; font-size: 11.5px; color: var(--pgv-text-muted); }
+.pgv-menu-edit { display: flex; align-items: center; gap: 4px; padding: 2px; }
 .pgv-menu-editinput {
-  flex: 1 1 auto; min-width: 0;
-  font: inherit; font-size: 12.5px;
-  padding: 7px 9px; border-radius: 7px;
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-layer-1);
-  border: 1px solid var(--dsw-alias-brand-primary);
+  flex: 1 1 auto;
+  min-width: 0;
+  font: inherit;
+  font-size: 12.5px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  color: var(--pgv-text);
+  background: var(--pgv-surface-low);
+  border: 1px solid var(--pgv-primary);
   outline: none;
 }
 .pgv-menu-editok,
 .pgv-menu-editcancel {
   flex: 0 0 auto;
-  font: inherit; font-size: 11.5px; cursor: pointer;
-  padding: 6px 9px; border-radius: 6px;
-  background: transparent; border: 1px solid var(--dsw-alias-border-l1);
-  color: var(--dsw-alias-label-secondary);
-}
-.pgv-menu-editok {
-  color: var(--dsw-alias-label-primary);
-  border-color: var(--dsw-alias-brand-primary);
-}
-.pgv-menu-editok:hover { background: var(--dsw-alias-bg-layer-2); }
-.pgv-menu-editcancel:hover { color: var(--dsw-alias-label-primary); }
-/*
- * The group's component-level health dot. Same three hues as the ratio, plus a
- * neutral one for a group that is simply switched off. Colour is never the only
- * cue: every dot carries a tooltip naming what is missing.
- */
-.pgv-partdot {
-  width: 8px; height: 8px; border-radius: 999px; flex: 0 0 auto;
-  border: 1px solid transparent;
-}
-.pgv-partdot.is-all { background: var(--dsw-alias-state-success-primary); }
-.pgv-partdot.is-partial { background: var(--dsw-alias-state-warn-primary); }
-.pgv-partdot.is-none { background: var(--dsw-alias-state-error-primary); }
-.pgv-partdot.is-idle { background: var(--dsw-alias-state-idle-primary); }
-.pgv-partdot.is-empty { background: transparent; border-color: var(--dsw-alias-border-l2); }
-.pgv-chev {
-  display: inline-flex; align-items: center; gap: 4px;
-  font: inherit; font-size: 12px; line-height: 1;
-  padding: 4px 8px; border-radius: 7px; cursor: pointer;
-  color: var(--dsw-alias-label-secondary);
-  background: var(--dsw-alias-bg-base);
-  border: 1px solid var(--dsw-alias-border-l1);
-}
-.pgv-chev:hover { color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-border-l2); }
-.pgv-chev-glyph { font-size: 11px; }
-.pgv-chev-label { font-size: 12px; }
-
-/* Labelled action buttons: every control states what it does in words. */
-.pgv-act {
-  display: inline-flex; align-items: center; gap: 4px;
-  font: inherit; font-size: 12px; line-height: 1;
-  padding: 5px 9px; border-radius: 7px; cursor: pointer;
-  color: var(--dsw-alias-label-secondary);
-  background: var(--dsw-alias-bg-base);
-  border: 1px solid var(--dsw-alias-border-l1);
-  transition: background .12s ease, color .12s ease, border-color .12s ease;
-}
-.pgv-act:hover:not(:disabled) {
-  color: var(--dsw-alias-label-primary);
-  border-color: var(--dsw-alias-border-l2);
-}
-/* A disabled control reads as unavailable, not merely unresponsive. */
-.pgv-act:disabled {
-  opacity: .28;
-  cursor: not-allowed;
-  border-style: dashed;
-}
-.pgv-act:disabled:hover { color: inherit; border-color: var(--dsw-alias-border-l1); }
-.pgv-act.is-danger:hover:not(:disabled) {
-  color: var(--dsw-alias-state-error-primary);
-  border-color: var(--dsw-alias-state-error-primary);
-}
-/* A glyph-only control, sized to sit beside labelled ones without crowding. */
-.pgv-act.is-icon-only { padding: 6px 8px; font-size: 13px; }
-.pgv-act.is-active {
-  color: var(--dsw-alias-brand-primary);
-  border-color: var(--dsw-alias-brand-primary);
-  background: var(--dsw-alias-bg-layer-2);
-}
-/*
- * Each action keeps its own tint so the row of buttons is scannable by colour
- * rather than by reading every label: detail=neutral, tag=accent, note=warm,
- * remove=danger. Clicking a button deliberately changes nothing about its own
- * look: the panel opening below the row is the feedback.
- */
-.pgv-act.is-tag {
-  color: #4f86d6;
-  border-color: #4f86d6;
-}
-.pgv-act.is-tag:hover:not(:disabled) {
-  color: #6aa0e8;
-  border-color: #6aa0e8;
-}
-.pgv-act.is-add {
-  color: #3fa88a;
-  border-color: #3fa88a;
-}
-.pgv-act.is-add:hover:not(:disabled) {
-  color: #55c1a2;
-  border-color: #55c1a2;
-}
-.pgv-act.is-note {
-  color: var(--dsw-alias-state-warn-primary);
-  border-color: var(--dsw-alias-state-warn-primary);
-}
-.pgv-act.is-remove {
-  color: var(--dsw-alias-label-secondary);
-  border-color: var(--dsw-alias-border-l2);
-}
-.pgv-act.is-remove:hover:not(:disabled) {
-  color: var(--dsw-alias-state-error-primary);
-  border-color: var(--dsw-alias-state-error-primary);
-}
-.pgv-act-glyph { font-size: 12px; }
-.pgv-act-label { font-size: 12px; }
-
-/*
- * A member row is a quieter, flatter thing than the group header: no raised
- * background of its own, separated only by hairlines, with a hover tint that
- * makes the row under the pointer obvious.
- */
-.pgv-item + .pgv-item > .pgv-row { border-top: 1px solid var(--dsw-alias-border-l1); }
-.pgv-row {
-  display: flex; align-items: center; gap: 10px;
-  padding: 11px 14px; font-size: 13.5px;
-  min-height: 56px;
-  transition: background .12s ease;
-}
-.pgv-row:hover { background: var(--dsw-alias-bg-layer-1); }
-.pgv-row.is-dragging { opacity: .35; }
-
-/* Inline SVG icons use currentColor, so tone and is-on rules tint them. */
-.pgv-act-glyph svg { display: block; }
-.pgv-act.is-icon-only .pgv-act-glyph svg { width: 13px; height: 13px; }
-
-/* User tag: free text plus a colour, shown beside the plugin name. */
-.pgv-tags { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-.pgv-tag {
-  display: inline-flex; align-items: center; gap: 4px;
-  flex: 0 0 auto;
-  font-size: 10.5px; line-height: 1;
-  padding: 3px 7px; border-radius: 999px;
-  white-space: nowrap;
+  font: inherit;
+  font-size: 11.5px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pgv-border);
+  background: transparent;
+  color: var(--pgv-text-muted);
   cursor: pointer;
-  color: var(--tag-color);
-  border: 1px solid var(--tag-color);
-  /* Plain tint through a low-opacity overlay: no color-mix, so older Chromium
-     engines that do not parse it still render a readable pill. */
-  background: var(--dsw-alias-bg-base);
-  box-shadow: inset 0 0 0 999px rgba(128, 128, 128, .10);
 }
-.pgv-tag:hover { box-shadow: inset 0 0 0 999px rgba(128, 128, 128, .20); }
-.pgv-tag-dot {
-  width: 5px; height: 5px; border-radius: 999px;
-  background: var(--tag-color);
-  flex: 0 0 auto;
-}
-.pgv-tag-x {
-  font: inherit; font-size: 9px; line-height: 1;
-  background: none; border: none; padding: 0 0 0 2px;
-  color: inherit; cursor: pointer; opacity: .7;
-}
-.pgv-tag-x:hover { opacity: 1; }
+.pgv-menu-editok { color: var(--pgv-primary); border-color: var(--pgv-primary); }
 
-/* Tag editor, opened under a row. */
-.pgv-tagslot {
-  padding: 10px 14px 12px 31px;
-  background: var(--dsw-alias-bg-layer-2);
-  border-top: 1px dashed var(--dsw-alias-border-l1);
+/* Tag & note inline editors */
+.pgv-noteedit { padding-left: 16px; }
+.pgv-note-input {
+  width: 100%;
+  font: inherit;
+  font-size: 12px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  color: var(--pgv-text);
+  background: var(--pgv-surface);
+  border: 1px solid var(--pgv-primary);
+  outline: none;
 }
-.pgv-tageditor { display: flex; flex-direction: column; gap: 9px; }
+.pgv-tagslot {
+  padding: 10px 16px 12px 32px;
+  background: var(--pgv-surface-mid);
+  border-top: 1px dashed var(--pgv-border);
+}
+.pgv-tageditor { display: flex; flex-direction: column; gap: 8px; }
 .pgv-tag-current { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-height: 20px; }
 .pgv-tag-compose { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .pgv-tag-input {
-  font: inherit; font-size: 12.5px; line-height: 1.4;
-  flex: 1 1 240px; min-width: 180px;
-  padding: 6px 10px; border-radius: 8px;
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-base);
-  border: 1px solid var(--dsw-alias-border-l1);
-}
-.pgv-tag-input:focus {
+  flex: 1 1 220px;
+  min-width: 160px;
+  font: inherit;
+  font-size: 12.5px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  color: var(--pgv-text);
+  background: var(--pgv-surface);
+  border: 1px solid var(--pgv-border);
   outline: none;
-  border-color: var(--dsw-alias-brand-primary);
 }
-.pgv-tag-input::placeholder { color: var(--dsw-alias-label-secondary); }
+.pgv-tag-input:focus { border-color: var(--pgv-primary); }
 .pgv-tag-colors { display: inline-flex; gap: 4px; flex-wrap: wrap; }
-.pgv-tag-add {
-  font: inherit; font-size: 12px; line-height: 1;
-  padding: 6px 12px; border-radius: 8px; cursor: pointer;
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-layer-1);
-  border: 1px solid var(--dsw-alias-brand-primary);
-}
-.pgv-tag-add:disabled { opacity: .35; cursor: not-allowed; border-color: var(--dsw-alias-border-l1); }
-
 .pgv-swatch {
-  width: 20px; height: 20px; padding: 0;
-  border-radius: 6px; cursor: pointer;
-  border: 1px solid var(--dsw-alias-border-l2);
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid var(--pgv-border);
   background: transparent;
-  display: inline-flex; align-items: center; justify-content: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
 }
-.pgv-swatch:hover { border-color: var(--dsw-alias-label-primary); }
-.pgv-swatch.is-selected { box-shadow: 0 0 0 2px var(--dsw-alias-brand-primary); }
-.pgv-swatch-dot {
-  width: 13px; height: 13px; border-radius: 3px;
-  background: var(--swatch);
-  display: block;
-}
-.pgv-name { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.pgv-titlerow { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.pgv-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Provenance and switchability tags beside a plugin name. */
-.pgv-badge {
-  flex: 0 0 auto;
-  font-size: 10.5px; line-height: 1;
-  padding: 2px 6px; border-radius: 999px;
-  white-space: nowrap;
-  border: 1px solid var(--dsw-alias-border-l2);
-  color: var(--dsw-alias-label-secondary);
-  background: var(--dsw-alias-bg-layer-2);
-}
-/* Locked: cannot be switched from here. */
-.pgv-badge.is-locked {
-  border-style: dashed;
-  color: var(--dsw-alias-label-secondary);
-}
-/* Official: shipped by DeepSeek; still switchable when optional. */
-.pgv-badge.is-official {
-  color: var(--dsw-alias-brand-primary);
-  border-color: var(--dsw-alias-brand-primary);
-  background: transparent;
-}
-.pgv-badge.is-muted { opacity: .7; }
-/*
- * Component health badges: "broken" means none of the parts are running,
- * "partial-count" means some are. Both read as warnings rather than errors
- * because the bundle itself is enabled — this is a mismatch, not an install
- * failure.
- */
-.pgv-badge.is-partial-count {
-  color: var(--dsw-alias-state-warn-primary);
-  border-color: var(--dsw-alias-state-warn-primary);
-  background: transparent;
-}
-.pgv-badge.is-broken {
-  color: var(--dsw-alias-state-error-primary);
-  border-color: var(--dsw-alias-state-error-primary);
-  background: transparent;
-}
-/* Every part running. */
-.pgv-badge.is-ok-count {
-  color: var(--dsw-alias-state-success-primary);
-  border-color: var(--dsw-alias-state-success-primary);
-  background: transparent;
-}
-/*
- * Zero running because the plugin itself is off: expected, not a fault, so it
- * borrows the neutral idle colour rather than red.
- */
-.pgv-badge.is-off-count {
-  color: var(--dsw-alias-label-secondary);
-  border-color: var(--dsw-alias-border-l1);
-  background: transparent;
-}
-/* A 1-of-1 plugin: kept for column alignment, dimmed so it stops shouting. */
-.pgv-badge.is-quiet { opacity: .45; }
-.pgv-badge.is-quiet:hover { opacity: 1; }
-/* Second line: a user note wins, otherwise the plugin's own description.
-   One line only, ellipsised: the description must never push the buttons out
-   of the row or make rows different heights. */
-.pgv-id {
-  font-size: 11.5px; line-height: 1.35;
-  color: var(--dsw-alias-label-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 100%;
-}
-/* A note is the user's own words, so it is tinted to read as authored text. */
-.pgv-id.is-note { color: var(--dsw-alias-brand-primary); }
-.pgv-noteedit { display: block; }
-.pgv-note-input {
-  font: inherit; font-size: 12px; line-height: 1.4;
-  width: 100%;
-  padding: 4px 8px; border-radius: 7px;
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-base);
-  border: 1px solid var(--dsw-alias-brand-primary);
-}
-.pgv-note-input::placeholder { color: var(--dsw-alias-label-secondary); }
-/*
- * Actions stay visible instead of appearing on hover. Hiding them saved space but
- * made the row's controls undiscoverable, and the colours only help when they are
- * on screen. A fixed flex basis also stops a long description from squeezing them.
- */
-.pgv-actions {
-  display: flex; gap: 4px;
-  flex: 0 0 auto;
-  flex-wrap: nowrap;
-}
+.pgv-swatch.is-selected { box-shadow: 0 0 0 2px var(--pgv-primary); }
+.pgv-swatch-dot { width: 12px; height: 12px; border-radius: 3px; background: var(--swatch); }
 
-/* A locked group: visibly inert, and its rows refuse drag and toggling. */
-.pgv-group.is-locked {
-  border-color: var(--dsw-alias-border-l2);
-  border-style: solid;
-}
-.pgv-group.is-locked .pgv-head {
-  cursor: default;
-  /* The header keeps its raised background but loses the active accent. */
-  background: var(--dsw-alias-bg-layer-1);
-}
-.pgv-group.is-locked .pgv-accent { opacity: .5; }
-.pgv-row.is-locked { cursor: default; }
-.pgv-row.is-locked .pgv-toggle { opacity: .4; cursor: not-allowed; }
-.pgv-lockbadge {
-  font-size: 11px; line-height: 1;
-  padding: 3px 7px; border-radius: 999px;
-  color: var(--dsw-alias-brand-primary);
-  border: 1px solid var(--dsw-alias-brand-primary);
-  white-space: nowrap;
-}
-.pgv-grip.is-disabled { cursor: default; opacity: .7; }
-
-.pgv-dot { width: 7px; height: 7px; border-radius: 999px; flex: 0 0 auto; }
-.pgv-dot.is-on { background: var(--dsw-alias-state-success-primary); }
-.pgv-dot.is-off { background: var(--dsw-alias-state-idle-primary); }
-.pgv-dot.is-busy { background: var(--dsw-alias-state-warn-primary); }
-
-/* Enable switch with a text state, so it never reads as an unknown slider. */
-.pgv-toggle {
-  display: inline-flex; align-items: center; gap: 7px;
-  font: inherit; font-size: 12px; line-height: 1;
-  padding: 5px 10px 5px 6px; border-radius: 999px; cursor: pointer;
-  color: var(--dsw-alias-label-secondary);
-  background: var(--dsw-alias-bg-base);
-  border: 1px solid var(--dsw-alias-border-l1);
-  transition: color .15s ease, border-color .15s ease, background .15s ease;
-}
-.pgv-toggle:hover:not(:disabled) { border-color: var(--dsw-alias-border-l2); }
-/* Guarded switch: visibly inert, keeps the plugin's real state readable. */
-.pgv-toggle.is-protected,
-.pgv-toggle.is-protected:hover {
-  opacity: .8;
-  cursor: not-allowed;
-  color: var(--dsw-alias-label-secondary);
-  border-color: var(--dsw-alias-border-l2);
-  border-style: dashed;
-  background: transparent;
-}
-.pgv-toggle.is-protected[data-on="true"] .pgv-track {
-  background: var(--dsw-alias-state-idle-primary);
-}
-.pgv-toggle.is-protected .pgv-toggle-text { font-size: 11.5px; }
-.pgv-toggle[data-on="true"] {
-  color: var(--dsw-alias-state-success-primary);
-  border-color: var(--dsw-alias-state-success-primary);
-}
-.pgv-toggle:disabled { opacity: .45; cursor: default; }
-.pgv-track {
-  position: relative; width: 30px; height: 17px; border-radius: 999px;
-  background: var(--dsw-alias-state-idle-primary);
-  transition: background .15s ease; flex: 0 0 auto;
-}
-.pgv-toggle[data-on="true"] .pgv-track { background: var(--dsw-alias-state-success-primary); }
-.pgv-knob {
-  position: absolute; top: 2px; left: 2px;
-  width: 13px; height: 13px; border-radius: 999px;
-  background: var(--dsw-alias-bg-base);
-  transition: transform .15s ease;
-}
-.pgv-toggle[data-on="true"] .pgv-knob { transform: translateX(13px); }
-.pgv-toggle-text { white-space: nowrap; }
-
-/* Inline "分配到 <分组>" picker on an ungrouped row. */
-.pgv-assign { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
-.pgv-assign-label { font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
-.pgv-select {
-  font: inherit; font-size: 12px; line-height: 1;
-  padding: 5px 8px; border-radius: 7px; cursor: pointer;
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-base);
-  border: 1px solid var(--dsw-alias-border-l1);
-  max-width: 168px;
-  transition: border-color .12s ease;
-}
-.pgv-select:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary); }
-.pgv-select:disabled { opacity: .45; cursor: default; }
-.pgv-select:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
-
-.pgv-empty {
-  margin: 0; padding: 12px; font-size: 12.5px;
-  color: var(--dsw-alias-label-secondary);
-}
+/* Picker & select */
 .pgv-picker {
-  display: flex; flex-wrap: wrap; gap: 6px;
-  padding: 10px 12px;
-  border-top: 1px solid var(--dsw-alias-border-l1);
-  background: var(--dsw-alias-bg-layer-2);
-  max-height: 220px; overflow-y: auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--pgv-border);
+  background: var(--pgv-surface-mid);
+  max-height: 220px;
+  overflow-y: auto;
 }
 .pgv-chip {
-  font: inherit; font-size: 12px; padding: 5px 10px; border-radius: 7px; cursor: pointer;
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-base);
-  border: 1px solid var(--dsw-alias-border-l1);
+  font: inherit;
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--pgv-border);
+  background: var(--pgv-surface-low);
+  color: var(--pgv-text);
+  cursor: pointer;
 }
-.pgv-chip:hover { border-color: var(--dsw-alias-brand-primary); }
+.pgv-chip:hover { border-color: var(--pgv-primary); color: var(--pgv-primary); }
 
-.pgv-notice {
-  display: flex; align-items: center; gap: 8px;
-  padding: 9px 12px; border-radius: 9px; font-size: 12.5px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-bg-layer-2);
+.pgv-select {
+  font: inherit;
+  font-size: 12px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pgv-border);
+  background: var(--pgv-surface);
+  color: var(--pgv-text);
+  max-width: 148px;
+  cursor: pointer;
 }
-.pgv-notice.is-error { border-color: var(--dsw-alias-state-error-primary); }
-.pgv-notice.is-warn { border-color: var(--dsw-alias-state-warn-primary); }
-.pgv-notice.is-ok { border-color: var(--dsw-alias-state-success-primary); }
-/*
- * Restore-progress bar. Two lines: what it is doing (with the percentage on the
- * right) and a track with a fill. The fill animates its width, so a series of
- * quick steps reads as steady movement instead of a jump; the transition is
- * short enough that the last step still lands visibly.
- */
-.pgv-progress {
-  display: flex; flex-direction: column; gap: 6px;
-  padding: 10px 12px; border-radius: 9px;
-  border: 1px solid var(--dsw-alias-brand-primary);
-  background: var(--dsw-alias-bg-layer-2);
-}
-.pgv-progress-line {
-  display: flex; align-items: baseline; gap: 10px;
+.pgv-select:disabled { opacity: .45; cursor: not-allowed; }
+
+/* Notices, progress, empty */
+.pgv-empty {
+  margin: 0;
+  padding: 16px;
   font-size: 12.5px;
+  color: var(--pgv-text-muted);
 }
-.pgv-progress-text {
-  flex: 1 1 auto; min-width: 0;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: var(--dsw-alias-label-primary);
+.pgv-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  background: var(--pgv-surface-mid);
+  border: 1px solid var(--pgv-border);
 }
-.pgv-progress-pct {
+.pgv-notice.is-error { border-color: var(--pgv-err); }
+.pgv-notice.is-warn { border-color: var(--pgv-warn); }
+.pgv-notice.is-ok { border-color: var(--pgv-ok); }
+.pgv-notice-text { flex: 1 1 auto; }
+
+.pgv-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--pgv-primary);
+  background: var(--pgv-surface-mid);
+}
+.pgv-progress-line { display: flex; align-items: baseline; gap: 10px; font-size: 12.5px; }
+.pgv-progress-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pgv-progress-pct { flex: 0 0 auto; font-variant-numeric: tabular-nums; color: var(--pgv-text-muted); }
+.pgv-progress-track { height: 6px; border-radius: 999px; overflow: hidden; background: var(--pgv-surface-highest); }
+.pgv-progress-fill { display: block; height: 100%; border-radius: 999px; background: var(--pgv-primary); transition: width 180ms ease; }
+
+/* Batch update report: same shell as the preset progress bar, plus a per-plugin list */
+.pgv-batch.is-done { border-color: var(--pgv-border); }
+.pgv-batch-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.pgv-batch-chev {
+  display: inline-block;
   flex: 0 0 auto;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--pgv-text-muted);
+  transition: transform 140ms ease-out;
+}
+.pgv-batch-chev.is-open { transform: rotate(90deg); }
+.pgv-batch-right { display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.pgv-batch-close {
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--pgv-border);
+  background: transparent;
+  color: var(--pgv-text-muted);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 18px;
+  cursor: pointer;
+}
+.pgv-batch-close:hover { color: var(--pgv-text); border-color: var(--pgv-text-muted); }
+.pgv-batch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  max-height: 240px;
+  overflow: auto;
+}
+.pgv-batch-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
-  color: var(--dsw-alias-label-secondary);
 }
-.pgv-progress-track {
-  height: 6px; border-radius: 999px; overflow: hidden;
-  background: var(--dsw-alias-border-l1);
+.pgv-batch-row.is-wait { color: var(--pgv-text-muted); opacity: .7; }
+.pgv-batch-row.is-ok { color: var(--pgv-text); }
+.pgv-batch-row.is-err { color: var(--pgv-red-fg); background: var(--pgv-red-bg); }
+.pgv-batch-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pgv-batch-ver { flex: 0 0 auto; color: var(--pgv-text-muted); }
+.pgv-batch-state { flex: 0 0 auto; font-weight: 600; }
+.pgv-batch-row.is-ok .pgv-batch-state { color: var(--pgv-green-fg); }
+.pgv-batch-note { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .85; }
+/* 报错要能带走：单独一颗小按钮，复制的是原文，不是截断后的显示。 */
+.pgv-batch-copy,
+.pgv-batch-copyall {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid var(--pgv-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pgv-text-muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 120ms ease-out, color 120ms ease-out;
 }
-.pgv-progress-fill {
-  display: block; height: 100%; border-radius: 999px;
-  background: var(--dsw-alias-brand-primary);
-  transition: width .18s ease;
+.pgv-batch-copy:hover,
+.pgv-batch-copyall:hover {
+  background: var(--pgv-surface-high);
+  color: var(--pgv-text);
 }
-/* Incident notice shown when the view itself fails to render. */
+.pgv-batch-copyall {
+  align-self: flex-start;
+  margin-top: 6px;
+}
+.pgv-batch-hint { margin: 4px 0 0; font-size: 12px; color: var(--pgv-text-muted); }
+
 .pgv-crash {
-  padding: 16px; border-radius: 10px; font-size: 13px; line-height: 1.7;
-  border: 1px solid var(--dsw-alias-state-error-primary);
-  background: var(--dsw-alias-bg-layer-1);
+  padding: 16px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.7;
+  border: 1px solid var(--pgv-err);
+  background: var(--pgv-surface-low);
 }
 .pgv-crash-title { font-weight: 600; margin-bottom: 8px; }
 .pgv-crash-body {
-  font-family: ui-monospace, Consolas, monospace; font-size: 11.5px;
-  white-space: pre-wrap; word-break: break-word;
-  color: var(--dsw-alias-label-secondary);
-  max-height: 220px; overflow: auto;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--pgv-text-muted);
+  max-height: 220px;
+  overflow: auto;
 }
 .pgv-crash-actions { margin-top: 12px; display: flex; gap: 8px; }
 `;
 
-    /**
-     * Defensive wrapper around the view.
-     *
-     * The host module table guarantees `createElement` and the hooks; it does not
-     * guarantee the class-component surface, so this deliberately avoids
-     * `React.Component`. Instead it renders the view inside a try/catch on the
-     * first paint and falls back to an error notice with the real message. A
-     * thrown render previously blanked the whole tab, which made every defect
-     * look identical; this keeps the page alive and reports what broke.
-     */
     function GuardedGroupsView(props) {
       const [failure, setFailure] = useState(null);
       if (failure) {
@@ -3652,13 +4198,13 @@ window.__ModuleLoader__.load({
             h('button', {
               key: 'retry',
               type: 'button',
-              className: 'pgv-btn',
+              className: 'pgv-btn pgv-btn-secondary',
               onClick: () => setFailure(null),
             }, '重试渲染'),
             h('button', {
               key: 'reload',
               type: 'button',
-              className: 'pgv-btn',
+              className: 'pgv-btn pgv-btn-secondary',
               onClick: () => window.location.reload(),
             }, '刷新页面'),
           ]),
@@ -3667,16 +4213,12 @@ window.__ModuleLoader__.load({
       try {
         return h(GroupsView, props);
       } catch (error) {
-        // Defer the state write out of this render pass.
         setTimeout(() => setFailure(error), 0);
         return h('div', { className: 'pgv-crash' }, '正在收集错误信息…');
       }
     }
 
     return {
-      // The generated Remote namespaces are separate services: `remote` alone
-      // does not create `ctx.remote.pluginManager`. The official plugin manager
-      // page declares these names explicitly, so this view declares them too.
       inject: ['slots', 'remote', 'remote.pluginManager'],
       apply(ctx) {
         liveCtx = ctx;
