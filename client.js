@@ -539,15 +539,25 @@ window.__ModuleLoader__.load({
       if (!latest) return null;
       if (current && compareVersions(latest, current) <= 0) return null;
 
+      // A plugin must never install itself: `updateBundle` rewrites `node_modules`
+      // under the running app, so the panel that started the install is reloaded
+      // out from under it and the install never finishes cleanly. The row still
+      // shows both versions, but its button opens the official detail page, which
+      // is DSH's own page and survives its own update.
+      const self = bundle.name === SELF_PACKAGE;
+
       // `updateBundle` needs the exact target version, a registry spec, and no
       // plugin-management restriction — `listBundles` already answers the first two.
-      const canDirectUpdate = bundle.update === 'registry' && bundle.readOnlyReason === undefined;
+      const canDirectUpdate = !self
+        && bundle.update === 'registry'
+        && bundle.readOnlyReason === undefined;
 
       return {
         current: current || '当前版本',
         latest,
         registry: extra.registry ?? null,
         canDirectUpdate,
+        self,
       };
     }
 
@@ -711,7 +721,6 @@ window.__ModuleLoader__.load({
       /** Where the version probe stands: 'idle' | 'probing' | 'done' | 'none'. */
       const [updatePhase, setUpdatePhase] = useState('idle');
       const [updateProgress, setUpdateProgress] = useState({ done: 0, total: 0, found: 0 });
-      const [updating, setUpdating] = useState({});
       const [notice, setNotice] = useState(null);
       const [layout, setLayout] = useState(EMPTY);
       const [busy, setBusy] = useState({});
@@ -898,23 +907,6 @@ window.__ModuleLoader__.load({
         [updateInfoOf],
       );
 
-      /**
-       * Update one bundle through the official `pluginManager.updateBundle`, which
-       * needs the exact target version and the registry that answered
-       * `listVersions` — exactly what the probe already recorded. The official page
-       * treats `failed` and `cancelled` as the only unhappy endings.
-       *
-       * Returns the outcome instead of writing a notice, so a batch run can collect
-       * one line per plugin and decide what to say at the end.
-       */
-      const applyUpdate = useCallback(async (bundleName) => {
-        const info = updateInfoOf(bundleByName.get(bundleName) ?? { name: bundleName });
-        if (!info?.latest) {
-          return { ok: false, reason: '没查到它该升到哪个版本，请重新检查更新。' };
-        }
-        return installBundleVersion(bundleName, info.latest, info.registry, null);
-      }, [bundleByName, updateInfoOf]);
-
       // The queue outlives this component (see `updateSession` above), so the
       // report is read back on mount instead of being rebuilt from local state.
       const [batch, setBatch] = useState(() => readUpdateSession());
@@ -948,31 +940,49 @@ window.__ModuleLoader__.load({
         });
       }, []);
 
+      /**
+       * Update a single plugin by putting it through the same queue a batch run
+       * uses. One install is still a queue of one: it gets the same progress
+       * report, the same per-plugin line and the same "copy the error" button,
+       * and — because the queue lives outside this component — a single install
+       * also survives a page switch. A separate code path for "just this one"
+       * used to show nothing but a spinner on the row, which looked like a hang.
+       */
       const updateBundle = useCallback(async (bundleName) => {
+        if (updateSession.running) {
+          // The queue is single-file: say so instead of swallowing the click.
+          setBatchOpen(true);
+          setNotice({ kind: 'warn', text: '正在更新别的插件，这一轮结束了再点它。' });
+          return;
+        }
         const info = updateInfoOf(bundleByName.get(bundleName) ?? { name: bundleName });
-        if (!info?.canDirectUpdate) {
+        if (!info?.latest) {
+          setNotice({ kind: 'warn', text: '没查到它该升到哪个版本，请重新检查更新。' });
+          return;
+        }
+        if (!info.canDirectUpdate) {
           if (openPackage) openPackage(bundleName);
           return;
         }
-        setUpdating((prev) => ({ ...prev, [bundleName]: true }));
+        const bundle = bundleByName.get(bundleName);
+        setBatchOpen(true);
         setNotice(null);
-        const result = await applyUpdate(bundleName);
-        setUpdating((prev) => { const next = { ...prev }; delete next[bundleName]; return next; });
-        if (!result.ok) {
-          setNotice({ kind: 'error', text: `更新「${bundleName}」失败：${result.reason}` });
-          return;
+        await runUpdateQueue([{
+          name: bundleName,
+          label: labelOf(bundle, bundleName),
+          from: info.current,
+          to: info.latest,
+          registry: info.registry,
+        }]);
+        const finished = updateSession.entries.find((row) => row.name === bundleName);
+        if (finished?.ok) {
+          clearFromUpdateMap(bundleName);
+          setBundles((prev) => prev.map((entry) => (
+            entry.name === bundleName ? { ...entry, version: finished.to } : entry
+          )));
         }
-        // The row's own badge is dropped right away instead of waiting for a full
-        // re-probe: a finished plugin should stop advertising an update instantly.
-        clearFromUpdateMap(bundleName);
-        setBundles((prev) => prev.map((bundle) => (
-          bundle.name === bundleName ? { ...bundle, version: result.to } : bundle
-        )));
-        setNotice({
-          kind: result.note === '重启 DSH 后生效' ? 'warn' : 'ok',
-          text: `「${bundleName}」已更新到 ${result.to}${result.note ? `，${result.note}` : ''}。`,
-        });
-      }, [applyUpdate, bundleByName, clearFromUpdateMap, openPackage, updateInfoOf]);
+        await readInventory();
+      }, [bundleByName, clearFromUpdateMap, openPackage, readInventory, updateInfoOf]);
 
       const lockReasonOf = useCallback((bundle) => {
         if (!bundle) return null;
@@ -1135,6 +1145,17 @@ window.__ModuleLoader__.load({
         [listed, pendingUpdates],
       );
 
+      /**
+       * The subset the toolbar can actually install in one go. A pending update
+       * this plugin may not install itself — its own, or one DSH manages — still
+       * counts in `updatableCount` (the row keeps its badge) but must not sit
+       * behind a primary button that would only produce a warning on click.
+       */
+      const directCount = useMemo(
+        () => pendingUpdates(listed).filter((entry) => entry.info.canDirectUpdate).length,
+        [listed, pendingUpdates],
+      );
+
       /** Newer versions that exist but were explicitly skipped by the user. */
       const ignoredCount = useMemo(
         () => listed.filter((bundle) => Boolean(updateInfoOf(bundle)?.ignored)).length,
@@ -1172,10 +1193,13 @@ window.__ModuleLoader__.load({
         const pending = pendingUpdates(listed);
         const queue = pending.filter((entry) => entry.info.canDirectUpdate);
         if (queue.length === 0) {
+          const selfPending = pending.some((entry) => entry.info.self);
           setNotice({
             kind: 'warn',
             text: pending.length > 0
-              ? '有更新的插件都得去官方详情页更新，这里没有能直接更新的。'
+              ? (selfPending
+                ? '要更新的插件得在官方插件页更新，这里只能看。'
+                : '有更新的插件都得去官方详情页更新，这里没有能直接更新的。')
               : '没有可更新的插件。',
           });
           return;
@@ -2043,10 +2067,12 @@ window.__ModuleLoader__.load({
         }
         const inBatch = Boolean(batch?.running)
           && Boolean(batch.entries.find((row) => row.name === bundleName && row.state === '更新中'));
-        const isUpdating = Boolean(updating[bundleName]) || inBatch;
-        const tip = `发现新版本：${info.current} → ${info.latest}`
-          + (info.prerelease ? '（预发布版）' : '')
-          + (info.canDirectUpdate ? '（点击直接更新）' : '（点击前往官方详情页更新）');
+        const isUpdating = inBatch;
+        const tip = info.self
+          ? `新版 ${info.latest} 已发布（当前 ${info.current}）。插件不能在自己的界面里装自己，点击打开官方详情页更新`
+          : `发现新版本：${info.current} → ${info.latest}`
+            + (info.prerelease ? '（预发布版）' : '')
+            + (info.canDirectUpdate ? '（点击直接更新）' : '（点击前往官方详情页更新）');
         return h('button', {
           key: 'update',
           type: 'button',
@@ -2611,19 +2637,33 @@ window.__ModuleLoader__.load({
           const batchRunning = Boolean(batch?.running);
           // Checking and updating are the same seat on the toolbar: idle it asks for
           // versions, and once versions are known the same click updates all of them.
-          if (updatableCount > 0 && !probing) {
+          if (directCount > 0 && !probing) {
             return h('button', {
               key: 'check',
               type: 'button',
               className: 'pgv-btn pgv-btn-primary',
-              title: `一次把 ${updatableCount} 个插件都升到最新版`,
+              title: `一次把 ${directCount} 个插件都升到最新版`,
               disabled: batchRunning,
               onClick: () => { updateAll(); },
             }, [
               ICONS.update(15),
               h('span', { key: 'l' }, batchRunning
-                ? `更新中 ${batch?.done ?? 0}/${batch?.total ?? updatableCount}`
-                : `全部更新（${updatableCount} 个更新）`),
+                ? `更新中 ${batch?.done ?? 0}/${batch?.total ?? directCount}`
+                : `全部更新（${directCount} 个）`),
+            ]);
+          }
+          // Nothing here can be installed from this panel: keep the count visible
+          // but send the click to the official page instead of failing silently.
+          if (updatableCount > 0 && !probing) {
+            return h('button', {
+              key: 'check',
+              type: 'button',
+              className: 'pgv-btn pgv-btn-ghost',
+              title: `${updatableCount} 个插件有新版本，但都得在官方插件页更新`,
+              onClick: () => { updateAll(); },
+            }, [
+              ICONS.update(15),
+              h('span', { key: 'l' }, `可更新 ${updatableCount} 个`),
             ]);
           }
           return h('button', {
