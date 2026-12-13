@@ -787,7 +787,7 @@ window.__ModuleLoader__.load({
           // The bundle list has to arrive first: only it says which rows DSH can
           // update from a registry, and that is what the version probe asks about.
           const [bundleRes, pluginRes] = await Promise.all([
-            remote.listBundles(),
+            remote.listBundles({}), // DSH 0.3 requires an options argument for the full list.
             remote.listPlugins(),
           ]);
           if (!bundleRes?.ok || !pluginRes?.ok) {
@@ -1041,9 +1041,40 @@ window.__ModuleLoader__.load({
         return 'partial';
       }
 
+      // The saved switch and the Host compatibility verdict are independent.
+      function issueOf(bundle) {
+        const error = bundle?.error;
+        if (!error) return null;
+        let label = '插件异常';
+        const details = [];
+        if (error.code === 'incompatible-version') {
+          label = '版本不兼容';
+          for (const item of error.incompatible ?? []) {
+            const ranges = [...new Set(Object.values(item.requirements ?? {}))];
+            if (item.runtimeVersion) details.push(`当前 DSH ${item.runtimeVersion}`);
+            if (ranges.length) details.push(`${item.name ?? bundle.name} 要求 ${ranges.join('、')}`);
+          }
+        } else if (error.code === 'unsupported-platform') {
+          label = '平台不支持';
+          if (error.platforms?.length) details.push(`支持平台 ${error.platforms.join('、')}`);
+        } else if (error.code === 'not-bundle') {
+          label = '插件包无效';
+        }
+        if (error.diagnostic) details.push(error.diagnostic);
+        if (!details.length && error.code) details.push(error.code);
+        return { key: 'bundle-error', kind: 'broken', label, text: [label, ...details].join('\n') };
+      }
+
+      function issueCountBadge(items) {
+        const count = items.filter((item) => item?.error).length;
+        return count ? h('span', { key: 'issues', className: 'pgv-badge is-broken' }, `异常 ${count}`) : null;
+      }
+
       const badgesOf = useCallback((bundle) => {
         if (!bundle) return [];
         const badges = [];
+        const issue = issueOf(bundle);
+        if (issue) badges.push(issue);
         const guard = lockReasonOf(bundle);
         if (guard) {
           badges.push({
@@ -1103,6 +1134,13 @@ window.__ModuleLoader__.load({
 
       const listed = useMemo(() => bundles.filter((bundle) => {
         if (!bundle?.name) return false;
+        // 官方自带的一律不显示。两条判据都不含包名清单：
+        //   official 标记 —— 官方可选/实验包；
+        //   @deepseek-ai/ 作用域 —— 兜住 official=false 的运行骨架
+        //   （dsh-base / dsh-web-app / dsh-desktop-host / dsh-sdk-preset /
+        //    dsh-acp-app / dsh-headless）。DSH 升级增删实验包时这里不用改。
+        if (bundle.official === true) return false;
+        if (bundle.name.startsWith('@deepseek-ai/')) return false;
         if (bundle.readOnlyReason === 'management-required') return false;
         if (bundle.readOnlyReason === 'unaddressable') return false;
         if (OTHER_RUN_SHAPES.has(bundle.name)) return false;
@@ -1111,13 +1149,18 @@ window.__ModuleLoader__.load({
 
       const assignable = listed;
 
+      const listedNames = useMemo(() => new Set(listed.map((bundle) => bundle.name)), [listed]);
+
       const groupedNames = useMemo(() => {
         const set = new Set();
         for (const group of groups) {
-          for (const member of group.members ?? []) set.add(member);
+          for (const member of group.members ?? []) {
+            // 老分组里可能还留着官方包的名字；它们不显示了，也不该再算进组内计数。
+            if (listedNames.has(member)) set.add(member);
+          }
         }
         return set;
-      }, [groups]);
+      }, [groups, listedNames]);
 
       const ungrouped = useMemo(
         () => assignable.filter((bundle) => !groupedNames.has(bundle.name)),
@@ -1876,6 +1919,7 @@ window.__ModuleLoader__.load({
           name,
           (layout.notes ?? {})[name] ?? '',
           describeOf(bundle),
+          bundle?.error ? `异常 ${issueOf(bundle).label}` : '',
           ...(layout.tags ?? {})[name]?.map((tag) => tag.text) ?? [],
         ];
         return parts.join('\n').toLowerCase();
@@ -2482,6 +2526,7 @@ window.__ModuleLoader__.load({
                 className: 'pgv-count',
                 title: `已启用 ${onCount} / 共 ${allMembers.length}`,
               }, `${onCount}/${allMembers.length}`),
+              issueCountBadge(members.map((name) => bundleByName.get(name))),
               updatableInGroup > 0
                 ? h('span', {
                   key: 'upd',
@@ -3116,6 +3161,7 @@ window.__ModuleLoader__.load({
                 h('div', { key: 'left', className: 'pgv-head-left is-static' }, [
                   h('h2', { key: 'title', className: 'pgv-grouptitle' }, '未分组'),
                   h('span', { key: 'count', className: 'pgv-count' }, String(ungrouped.length)),
+                  issueCountBadge(visibleUngrouped),
                 ]),
                 h('span', { key: 'hint', className: 'pgv-hint' },
                   groups.length === 0
